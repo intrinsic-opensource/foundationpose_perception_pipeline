@@ -268,16 +268,15 @@ def _source_files(source: Path) -> list[tuple[str, Path]]:
     return sorted(files.items())
 
 
-def _source_file_stats(source: Path) -> list[dict[str, int | str]]:
+def _stats_for_files(files: list[tuple[str, Path]]) -> list[dict[str, int | str]]:
     entries: list[dict[str, int | str]] = []
-    for rel, path in _source_files(source):
+    for rel, path in files:
         stat = path.stat()
         entries.append({"path": rel, "size": stat.st_size, "mtime_ns": stat.st_mtime_ns})
     return entries
 
 
-def _file_digest(path: Path) -> str:
-    files = _source_files(path)
+def _digest_files(files: list[tuple[str, Path]]) -> str:
     digest = hashlib.sha256()
     if len(files) == 1:
         with files[0][1].open("rb") as handle:
@@ -297,6 +296,41 @@ def _file_digest(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _file_digest(path: Path) -> str:
+    return _digest_files(_source_files(path))
+
+
+def _refresh_sidecar_stats(
+    sidecar: Path, recorded: dict, source: Path, files: list[tuple[str, Path]]
+) -> None:
+    """Persist refreshed stat metadata atomically after a digest match (best-effort)."""
+    import tempfile
+
+    try:
+        stat = source.stat()
+        updated = dict(
+            recorded,
+            model_size=stat.st_size,
+            model_mtime_ns=stat.st_mtime_ns,
+            source_files=_stats_for_files(files),
+        )
+        payload = json.dumps(updated, indent=2)
+    except OSError:
+        return
+    temporary: str | None = None
+    try:
+        fd, temporary = tempfile.mkstemp(dir=sidecar.parent, suffix=".plan.json.tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        os.replace(temporary, sidecar)
+        temporary = None
+    except OSError:
+        pass
+    finally:
+        if temporary is not None:
+            Path(temporary).unlink(missing_ok=True)
+
+
 def _sidecar(source: Path, key: dict, precision: str, tf32: bool, workspace_mb: int | None) -> dict:
     """Everything worth knowing about a built plan, including the source model's provenance.
 
@@ -304,13 +338,14 @@ def _sidecar(source: Path, key: dict, precision: str, tf32: bool, workspace_mb: 
     records `(path, size, mtime_ns)` for the `.onnx` graph and every referenced external weight
     file so a reader can detect re-exports and modified external weights without re-hashing.
     """
+    files = _source_files(source)
     stat = source.stat()
     return dict(
         key,
-        model_sha256=_file_digest(source),
+        model_sha256=_digest_files(files),
         model_size=stat.st_size,
         model_mtime_ns=stat.st_mtime_ns,
-        source_files=_source_file_stats(source),
+        source_files=_stats_for_files(files),
         precision=precision,
         tf32=tf32,
         workspace_mb=workspace_mb,
@@ -321,7 +356,8 @@ def _recorded_stats_match(source: Path, recorded_files: object) -> bool:
     """Fast-path stat check over every file recorded at build time without re-parsing the ONNX."""
     if not isinstance(recorded_files, list) or not recorded_files:
         return False
-    base = source.parent.resolve()
+    resolved_source = source.resolve()
+    base = resolved_source.parent
     saw_source = False
     for entry in recorded_files:
         if not isinstance(entry, dict):
@@ -338,11 +374,11 @@ def _recorded_stats_match(source: Path, recorded_files: object) -> bool:
             return False
         if stat.st_size != entry.get("size") or stat.st_mtime_ns != entry.get("mtime_ns"):
             return False
-        if candidate == source:
+        if candidate == resolved_source:
             saw_source = True
     if not saw_source:
         return False
-    conventional = source.with_name(source.name + "_data")
+    conventional = resolved_source.with_name(resolved_source.name + "_data")
     recorded_names = {entry["path"] for entry in recorded_files}
     return not (conventional.is_file() and conventional.name not in recorded_names)
 
@@ -387,14 +423,16 @@ def _check_reusable(
             )
 
     if not _recorded_stats_match(source, recorded.get("source_files")):
-        if recorded["model_sha256"] != _file_digest(source):
+        files = _source_files(source)
+        if recorded["model_sha256"] != _digest_files(files):
             log.warning(
                 "%s is stale (%s or its external weights changed); rebuilding it",
                 destination.name,
                 source.name,
             )
             return False
-        log.debug("%s touched but unchanged; reusing %s", source.name, destination.name)
+        _refresh_sidecar_stats(sidecar, recorded, source, files)
+        log.debug("%s touched or legacy sidecar verified; refreshed stats for %s", source.name, destination.name)
     return True
 
 

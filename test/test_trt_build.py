@@ -168,13 +168,31 @@ class TrtBuildCacheTest(unittest.TestCase):
         sidecar.write_text(json.dumps(trt_build._sidecar(onnx, key, "fp32", True, None)), encoding="utf-8")
 
         # Fast-path hit without recomputing sha256.
-        with patch.object(trt_build, "_file_digest", side_effect=AssertionError("should not hash on hit")):
+        with patch.object(trt_build, "_digest_files", side_effect=AssertionError("should not hash on hit")):
             self.assertTrue(trt_build._check_reusable(plan, onnx, "fp32", True, None))
 
-        # Touching mtime without changing content still reuses after digest verification.
+        # Touching mtime without changing content reuses and refreshes sidecar stats.
         st = ext.stat()
         os.utime(ext, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
         self.assertTrue(trt_build._check_reusable(plan, onnx, "fp32", True, None))
+        with patch.object(trt_build, "_digest_files", side_effect=AssertionError("should not re-hash after refresh")):
+            self.assertTrue(trt_build._check_reusable(plan, onnx, "fp32", True, None))
+
+        # Legacy sidecar (no source_files) verifies once, backfills source_files, then hits fast path.
+        legacy = json.loads(sidecar.read_text(encoding="utf-8"))
+        legacy.pop("source_files", None)
+        sidecar.write_text(json.dumps(legacy), encoding="utf-8")
+        self.assertTrue(trt_build._check_reusable(plan, onnx, "fp32", True, None))
+        self.assertIn("source_files", json.loads(sidecar.read_text(encoding="utf-8")))
+        with patch.object(trt_build, "_digest_files", side_effect=AssertionError("should hit fast path after backfill")):
+            self.assertTrue(trt_build._check_reusable(plan, onnx, "fp32", True, None))
+
+        # Read-only cache directory fails best-effort refresh silently without rejecting a valid plan.
+        legacy = json.loads(sidecar.read_text(encoding="utf-8"))
+        legacy.pop("source_files", None)
+        sidecar.write_text(json.dumps(legacy), encoding="utf-8")
+        with patch("tempfile.mkstemp", side_effect=PermissionError("read-only")):
+            self.assertTrue(trt_build._check_reusable(plan, onnx, "fp32", True, None))
 
         # Mutating the external weight file (even leaving .onnx untouched!) triggers rebuild warning.
         ext.write_bytes(b"weights-v2")
