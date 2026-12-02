@@ -14,7 +14,7 @@ placeholders with your own paths/names before running them.
 This file covers **installing, configuring and running** it. For how it is put together — module
 layout, the inference/evaluation split, the pose metric, the optional refinement and rerank
 stages, and the output artifacts — see
-**[ARCHITECTURE.md](ARCHITECTURE.md)**. The local agent guides under `.agent/skills/` provide setup and run procedures.
+**[ARCHITECTURE.md](ARCHITECTURE.md)**. The local agent guides under `skills/` (aliased at `.agents/skills/`) provide setup and run procedures.
 
 **Contents:** [Requirements](#1-requirements) · [Install](#2-install) · [Verify](#3-verify-the-install) ·
 [Quickstart](#4-quickstart) · [Configuration](#5-configuration) ·
@@ -96,7 +96,7 @@ for the reason explained in §2.2. If you would rather not use uv:
 
 ```bash
 uv pip install -e .
-uv pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cu128
+uv pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cu130
 ```
 
 **Keep the upper bounds in `pyproject.toml`.** `sam3` pins `numpy<2,>=1.26`, but current
@@ -123,7 +123,7 @@ machines and not the author's. The symptom is `ModuleNotFoundError: No module na
 cd ..
 git clone https://github.com/facebookresearch/sam3
 cd sam3
-git fetch origin pull/637/head && git checkout 608457d816009fc369a02c692f27efdd7256b442
+git checkout 96914d2425f90a64f45ca977c2b5165418099543
 uv pip install --python ../pipeline/.venv/bin/python -e .
 cd ../pipeline
 ```
@@ -143,7 +143,7 @@ PyPI is a different package.
 
 | | |
 |---|---|
-| `facebookresearch/sam3` commit | `608457d816009fc369a02c692f27efdd7256b442` ([PR #637](https://github.com/facebookresearch/sam3/pull/637)) |
+| `facebookresearch/sam3` commit | `96914d2425f90a64f45ca977c2b5165418099543` |
 | `facebook/sam3` checkpoint revision | `3c879f39826c281e95690f02c7821c4de09afae7` |
 | `sam3.pt` sha256 | `9999e2341ceef5e136daa386eecb55cb414446a00ac2b55eb2dfd2f7c3cf8c9e` |
 
@@ -272,8 +272,10 @@ python tools/export_sam3_to_onnx.py --config <profile> --checkpoint /path/to/sam
 ```
 
 `--output-dir /path/to/models` overrides the export destination. If using that flag, configure
-the runtime to use the same directory. Export uses CUDA by default when available and falls back to
-CPU otherwise (or can be selected explicitly with `--device`).
+the runtime to use the same directory. Export requires a CUDA device — upstream SAM3 (`96914d2`)
+builds two of its caches with a hardcoded `device="cuda"`, so a CPU model fails during decoder
+tracing. Select a GPU with `CUDA_VISIBLE_DEVICES`. Pass `--verify` (requires `onnxruntime`) to
+numerically check each exported ONNX graph against PyTorch.
 
 The exporter calls upstream backbone and grounding forwards, uses actual feature shapes and
 sequence-first text features, and copies the matching BPE vocabulary. It produces four static,
@@ -282,7 +284,8 @@ Vision input is 1008×1008; text input is 32 tokens. Separate grounding graphs p
 empty/non-empty geometric-prompt branches. Box prompts use normalized `cxcywh` and labels.
 
 No separate compilation command is required. SAM3 builds or reuses vision, text and mask-decoder
-plans when the processor is created. The box decoder builds/loads lazily on first refinement.
+plans when the processor is created (FP32 with TF32 enabled by default, whereas upstream PyTorch
+SAM3 runs under BF16 autocast). The box decoder builds/loads lazily on first refinement.
 
 A compiled plan is **not portable** — it is specific to the GPU architecture, the TensorRT
 version, the precision and the input shape. `engine_cache/` keys on exactly those, and the JSON
@@ -306,24 +309,19 @@ trtexec --onnx="$MODEL_DIR/sam3_box_decoder.onnx" --saveEngine="$MODEL_DIR/engin
 These named plans take precedence over ONNX and are not automatically invalidated. Replace or
 remove them when re-exporting. `--sam3-models-dir` selects another SAM3 directory.
 
-**Before the first box-decoder build, add `libnvinfer_vc_plugin.so.10`.** No TensorRT wheel ships
-it, so that one build — and only that one — fails with `(parseFromFile): INTERNAL_ERROR: Unable
-to open library: libnvinfer_vc_plugin.so.10`. Fetch it once:
+**Before the first box-decoder build, provide `libnvinfer_vc_plugin.so.10`.** `sam3_box_decoder.onnx`
+uses `ai.onnx::RoiAlign`, whose TensorRT parser plugin lives in `libnvinfer_vc_plugin.so.10` (not
+bundled in `tensorrt-cu13-libs`). Without it, that one build fails with
+`(parseFromFile): INTERNAL_ERROR: Unable to open library: libnvinfer_vc_plugin.so.10`.
 
-```bash
-D=$(mktemp -d)
-curl -sSL -o "$D/vc.deb" https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/libnvinfer-vc-plugin10_10.16.1.11-1+cuda13.2_amd64.deb
-dpkg-deb -x "$D/vc.deb" "$D/x"
-cp "$D/x/usr/lib/x86_64-linux-gnu/libnvinfer_vc_plugin.so.10.16.1" \
-   .venv/lib/python3.12/site-packages/tensorrt_libs/libnvinfer_vc_plugin.so.10
-```
+Provide it via **one** of these matching the `tensorrt-cu13` pin in `pyproject.toml`:
 
-Match the version to the `tensorrt-cu13` pin in `pyproject.toml` whenever that pin moves. A
-`.venv` rebuild loses the file; `uv sync` does not. `apt install libnvinfer-vc-plugin10` is
-equivalent if you have root and the CUDA repo configured.
+- **Recommended (wheel, no root):** install `tensorrt-lean-cu13-libs==10.16.1.11` (`uv pip install --python .venv/bin/python tensorrt-lean-cu13-libs==10.16.1.11`, then add `.venv/lib/python3.12/site-packages/tensorrt_lean_libs` to `LD_LIBRARY_PATH`; preserve it with `uv sync --inexact`).
+- **System package (with root and the NVIDIA CUDA apt repo):** `apt install libnvinfer-vc-plugin10`.
+- **NGC TensorRT container:** `libnvinfer_vc_plugin.so.10` is already installed on the system library path.
 
-SAM3 follows `--device` (`cuda` or `cuda:N`); stereo currently uses device 0.
-Use `--device cuda:0 --fp-device-id 0` for the single-GPU pipeline.
+Both SAM3 and FoundationStereo follow `--device` (`cuda` or `cuda:N`); FoundationPose follows
+`--fp-device-id`. Use `--device cuda:0 --fp-device-id 0` for the single-GPU pipeline.
 
 ---
 
@@ -349,7 +347,7 @@ synchronized.`
 |---|---|
 | `... cannot open shared object file: No such file or directory` | A transitive `.so` is **missing from the search path**. Run the `ldd \| grep "not found"` check and extend `LD_LIBRARY_PATH`. |
 | `libc.so.6: version GLIBC_2.38 not found` / `libstdc++.so.6: version GLIBCXX_3.4.31 not found` | **A different failure entirely, despite surfacing through the same `ldd` check.** The library is found; the host's C/C++ runtime is too old. `LD_LIBRARY_PATH` cannot fix this — no path on the machine contains the needed glibc, and no wheel ships one. The host OS is below the floor in §1; use Ubuntu 24.04 or newer. Distinguish the two by the word **`version`** in the message. |
-| `(parseFromFile): INTERNAL_ERROR: Unable to open library: libnvinfer_vc_plugin.so.10` | Not the row above, despite the wording — no path will help. No TensorRT wheel ships this library and only the box-decoder build needs it. Fetch it once, per [§2.5](#25-export-and-build-sam3). |
+| `(parseFromFile): INTERNAL_ERROR: Unable to open library: libnvinfer_vc_plugin.so.10` | Only the `sam3_box_decoder.onnx` build hits this (for `ai.onnx::RoiAlign`). `tensorrt-cu13-libs` does not bundle it; install `tensorrt-lean-cu13-libs==10.16.1.11` (and put `tensorrt_lean_libs/` on `LD_LIBRARY_PATH`) or `libnvinfer-vc-plugin10` per [§2.5](#25-export-and-build-sam3). |
 | `CUDA driver version is insufficient` | Host driver older than 580. Check `nvidia-smi`, upgrade, reboot. |
 | `FoundationPose checkout not found` | `FOUNDATIONPOSE_ROOT` unset. |
 | `FoundationPose root does not exist` / missing library or weights | `run_dev.sh build` or `download_weights.sh` did not finish. |
@@ -466,9 +464,9 @@ overrides:
 
 The shipped default is `../../models`, relative to `config/defaults.yaml`. An overridden
 relative path resolves against the profile that defines it, even when that profile is outside
-this repository. `MODELS_DIR` overrides the YAML value. `--sam3-models-dir` overrides the
+this repository. `PERCEPTION_PIPELINE_MODELS_DIR` overrides the YAML value. `--sam3-models-dir` overrides the
 directory for SAM3; the stereo prebuild tool accepts `--models-dir`. There is no general
-`--models-dir` flag on `run_pipeline.py`: use YAML or `MODELS_DIR` for the shared root.
+`--models-dir` flag on `run_pipeline.py`: use YAML or `PERCEPTION_PIPELINE_MODELS_DIR` for the shared root.
 
 ```text
 <models_dir>/

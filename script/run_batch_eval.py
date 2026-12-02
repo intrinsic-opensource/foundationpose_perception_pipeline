@@ -80,7 +80,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--confidence-threshold", type=float, default=settings.detection.sam3_confidence_threshold
     )
-    parser.add_argument("--resolution", type=int, default=DEFAULT_SAM3_RESOLUTION)
+    parser.add_argument(
+        "--resolution",
+        type=int,
+        choices=[DEFAULT_SAM3_RESOLUTION],
+        default=DEFAULT_SAM3_RESOLUTION,
+        help=f"Fixed SAM3 ONNX input size ({DEFAULT_SAM3_RESOLUTION}x{DEFAULT_SAM3_RESOLUTION}); retained for CLI compatibility.",
+    )
     parser.add_argument(
         "--depth-source",
         choices=depth_source_choices(),

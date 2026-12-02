@@ -60,24 +60,24 @@ def _input_profiles(profile: ShapeProfile):
 
 def engine_path_for(
     onnx_path: Path, profile: ShapeProfile, precision: str, models_dir: Path | None = None, *,
-    workspace_mb: int | None = None, tf32: bool = True,
+    workspace_mb: int | None = None, tf32: bool = True, device_id: int = 0,
 ) -> Path:
     """Resolve the same cache key used by prebuilding and automatic compilation."""
     return engine_path_for_model(
         onnx_path, profiles=_input_profiles(profile), precision=precision,
-        models_dir=models_dir, workspace_mb=workspace_mb, tf32=tf32,
+        models_dir=models_dir, workspace_mb=workspace_mb, tf32=tf32, device_id=device_id,
     )
 
 
 def build_engine(
     onnx_path: Path | str, *, profile: ShapeProfile, precision: str = "fp32",
     models_dir: Path | None = None, workspace_mb: int | None = None,
-    tf32: bool = True, force: bool = False,
+    tf32: bool = True, device_id: int = 0, force: bool = False,
 ) -> Path:
     """Build or reuse a stereo plan; the runtime uses the same builder and cache."""
     return build_cached_engine(
         onnx_path, profiles=_input_profiles(profile), precision=precision,
-        models_dir=models_dir, workspace_mb=workspace_mb, tf32=tf32, force=force,
+        models_dir=models_dir, workspace_mb=workspace_mb, tf32=tf32, device_id=device_id, force=force,
     )
 
 

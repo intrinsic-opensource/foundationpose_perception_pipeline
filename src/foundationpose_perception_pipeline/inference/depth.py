@@ -166,7 +166,7 @@ def resolve_backend(model: Path | str | None, requested: str = AUTO_BACKEND) -> 
     if not claimed:
         known = ", ".join(f"{b.name} ({b.describe})" for b in backends.values() if b.describe)
         # Reached only for a path no backend recognises -- an unset model resolves to the
-        # conventional stereo model under MODELS_DIR and never lands here. In practice that means
+        # conventional stereo model under models_dir and never lands here. In practice that means
         # a typo, a directory, or a checkpoint (`.pth`) where an export was expected.
         raise SystemExit(
             f"No depth backend handles {model}. Registered: {known or 'none'}. The depth stage "
@@ -230,6 +230,8 @@ def generate_with_engine(
     max_width: int,
     fixed_height: int | None = None,
     base_camera: int = 0,
+    device_id: int = 0,
+    models_dir: Path | str | None = None,
     min_working_distance_m: float | None = None,
     max_working_distance_m: float | None = None,
     clahe_clip_limit: float | None = None,
@@ -255,6 +257,8 @@ def generate_with_engine(
                 model_str,
                 max_width=max_width,
                 fixed_height=fixed_height,
+                device_id=device_id,
+                models_dir=models_dir,
             ),
             base_camera=base_camera,
             max_width=max_width,

@@ -43,6 +43,7 @@ DEFAULTS_PATH = CONFIG_DIR / "defaults.yaml"
 # Not a profile -- it is the annotated template users copy, and it has placeholder paths.
 TEMPLATE_PROFILE_NAME = "example_bop"
 CONFIG_ENV_VAR = "PERCEPTION_PIPELINE_CONFIG"
+MODELS_DIR_ENV_VAR = "PERCEPTION_PIPELINE_MODELS_DIR"
 
 
 class ConfigError(RuntimeError):
@@ -76,15 +77,17 @@ def foundationpose_root_missing_message() -> str:
 
 
 def models_dir_default() -> Path:
-    """Resolve the model directory without requiring a dataset for standalone tools."""
-    config, dataset = preparse_config(), preparse_dataset()
-    if config or dataset or os.environ.get(CONFIG_ENV_VAR) or len(available_profiles()) == 1:
-        return settings_from_argv().models_dir
+    """Resolve the default model directory without inspecting ``sys.argv``.
+
+    Uses ``$PERCEPTION_PIPELINE_MODELS_DIR`` if set, otherwise ``models_dir`` from
+    ``config/defaults.yaml``. Entry points that load a dataset profile should resolve
+    ``settings.models_dir`` once and pass it explicitly to library code.
+    """
     return _models_dir(_read_yaml(DEFAULTS_PATH), {}, DEFAULTS_PATH)
 
 
 def _models_dir(defaults: dict, overrides: dict, profile_path: Path) -> Path:
-    value = os.environ.get("MODELS_DIR")
+    value = os.environ.get(MODELS_DIR_ENV_VAR)
     if value:
         return Path(value).expanduser().resolve()
     value = overrides.get("models_dir", defaults["models_dir"])
@@ -92,6 +95,15 @@ def _models_dir(defaults: dict, overrides: dict, profile_path: Path) -> Path:
         raise ConfigError(f"{profile_path}: models_dir must be a non-empty path")
     base = profile_path.parent if "models_dir" in overrides else DEFAULTS_PATH.parent
     return _resolve_path(value, base)
+
+
+def parse_cuda_device_id(device: str) -> int:
+    """Parse ``'cuda'`` or ``'cuda:<index>'`` into an integer GPU device index."""
+    if device == "cuda":
+        return 0
+    if device.startswith("cuda:") and device[5:].isdigit():
+        return int(device[5:])
+    raise ValueError(f"Expected 'cuda' or 'cuda:<device_id>', got {device!r}")
 
 
 def help_requested(argv: list[str] | None = None) -> bool:
@@ -246,7 +258,7 @@ class DepthSettings:
     """TensorRT engine the depth stage runs, through TensorRT, in this process.
 
     Accepts an ONNX source (compiled on demand) or a precompiled engine path.
-    None uses the conventional stereo model under MODELS_DIR, with plans in engine_cache/.
+    None uses the conventional stereo model under ``models_dir``, with plans in ``engine_cache/``.
     """
 
 

@@ -21,7 +21,10 @@ SAM3_MODELS = {
 
 @dataclass(frozen=True)
 class ModelPaths:
-    """Use an explicit directory, MODELS_DIR, or the YAML models_dir setting.
+    """Use an explicit directory, ``$PERCEPTION_PIPELINE_MODELS_DIR``, or ``defaults.yaml``'s ``models_dir``.
+
+    Entry points should resolve a profile's ``models_dir`` once and pass it explicitly; calling
+    ``configured(None)`` falls back to ``models_dir_default()`` without reading ``sys.argv``.
 
     Named plans are user-supplied overrides. Automatically built plans live in the
     same cache directory with a fingerprint suffix; there is no directory search.

@@ -50,7 +50,7 @@ dependencies = [
   # working install.
   "tensorrt-cu13==10.16.1.11",   # matches the inference library's TensorRT 10.16
   "nvidia-cuda-runtime",         # provides libcudart.so.13
-  "cuda-bindings==12.9.4; sys_platform == 'linux'",
+  "cuda-bindings==13.0.3; sys_platform == 'linux'",
 ]
 
 # Deliberately NOT declared as dependencies:
@@ -61,8 +61,9 @@ dependencies = [
 # - FoundationPose  external checkout, injected via FOUNDATIONPOSE_ROOT / PYTHONPATH.
 #
 # CUDA-suffixed torch wheels are not on PyPI. The [tool.uv.index] block below points uv at the
-# cu128 index so `uv sync` resolves the +cu128 build rather than a CPU one. With plain pip:
-#   pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cu128
+# cu130 index so `uv sync` resolves the +cu130 build matching TensorRT/FoundationPose CUDA 13
+# rather than a CPU or CUDA 12 build. With plain pip:
+#   pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cu130
 
 [project.optional-dependencies]
 # Markdown -> HTML, for turning a sweep's `report.md` files into one bundled document. Nothing
@@ -91,13 +92,13 @@ where = ["src"]
 # CUDA wheels live on PyTorch's own index, not PyPI. `explicit = true` means only the packages
 # routed here in [tool.uv.sources] use it -- everything else still resolves from PyPI.
 [[tool.uv.index]]
-name = "pytorch-cu128"
-url = "https://download.pytorch.org/whl/cu128"
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
 explicit = true
 
 [tool.uv.sources]
-torch = { index = "pytorch-cu128" }
-torchvision = { index = "pytorch-cu128" }
+torch = { index = "pytorch-cu130" }
+torchvision = { index = "pytorch-cu130" }
 
 [tool.ruff]
 line-length = 110

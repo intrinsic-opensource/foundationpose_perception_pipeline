@@ -9,7 +9,9 @@ GPU dependencies are imported only when a build or cache lookup is requested.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import os
 from pathlib import Path
 
 from foundationpose_perception_pipeline.inference.models import ModelPaths
@@ -20,6 +22,8 @@ FINGERPRINT_LENGTH: int = 20
 DEFAULT_PRECISION: str = "fp32"
 SUPPORTED_PRECISIONS: tuple[str, ...] = ("fp32", "fp16", "bf16")
 DEFAULT_DEVICE_ID: int = 0
+_ONNX_DATA_LOCATION_EXTERNAL: int = 1
+_VC_PLUGIN_NAME: str = "libnvinfer_vc_plugin"
 
 Shape = tuple[int, ...]
 Profiles = dict[str, tuple[Shape, Shape, Shape]]
@@ -62,14 +66,232 @@ def _key_spec(
     }
 
 
+def _read_varint(stream: io.BufferedReader, limit: int) -> int | None:
+    value = 0
+    shift = 0
+    while stream.tell() < limit:
+        raw = stream.read(1)
+        if not raw:
+            return None
+        byte = raw[0]
+        value |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return value
+        shift += 7
+        if shift > 63:
+            return None
+    return None
+
+
+def _skip_field(stream: io.BufferedReader, wire_type: int, limit: int) -> bool:
+    if wire_type == 0:
+        return _read_varint(stream, limit) is not None
+    if wire_type == 1:
+        if stream.tell() + 8 > limit:
+            return False
+        stream.seek(8, os.SEEK_CUR)
+        return True
+    if wire_type == 2:
+        length = _read_varint(stream, limit)
+        if length is None or stream.tell() + length > limit:
+            return False
+        stream.seek(length, os.SEEK_CUR)
+        return True
+    if wire_type == 5:
+        if stream.tell() + 4 > limit:
+            return False
+        stream.seek(4, os.SEEK_CUR)
+        return True
+    return False
+
+
+def _iter_fields(stream: io.BufferedReader, limit: int):
+    while stream.tell() < limit:
+        tag = _read_varint(stream, limit)
+        if tag is None or tag == 0:
+            return
+        yield tag >> 3, tag & 0x07
+
+
+def _read_kv_entry(data: bytes) -> tuple[str, str]:
+    buf = io.BufferedReader(io.BytesIO(data))
+    key = value = ""
+    limit = len(data)
+    for field_num, wire_type in _iter_fields(buf, limit):
+        if wire_type == 2 and field_num in (1, 2):
+            length = _read_varint(buf, limit)
+            if length is None or buf.tell() + length > limit:
+                break
+            text = buf.read(length).decode("utf-8", errors="strict")
+            if field_num == 1:
+                key = text
+            else:
+                value = text
+        elif not _skip_field(buf, wire_type, limit):
+            break
+    return key, value
+
+
+def _scan_tensor_proto(stream: io.BufferedReader, limit: int, locations: set[str]) -> None:
+    data_location = 0
+    location: str | None = None
+    for field_num, wire_type in _iter_fields(stream, limit):
+        if field_num == 13 and wire_type == 2:  # TensorProto.external_data
+            length = _read_varint(stream, limit)
+            if length is None or stream.tell() + length > limit:
+                return
+            key, value = _read_kv_entry(stream.read(length))
+            if key == "location" and value:
+                location = value
+        elif field_num == 14 and wire_type == 0:  # TensorProto.data_location
+            val = _read_varint(stream, limit)
+            if val is None:
+                return
+            data_location = val
+        elif not _skip_field(stream, wire_type, limit):
+            return
+    if data_location == _ONNX_DATA_LOCATION_EXTERNAL and location is not None:
+        locations.add(location)
+
+
+def _scan_sparse_tensor_proto(stream: io.BufferedReader, limit: int, locations: set[str]) -> None:
+    for field_num, wire_type in _iter_fields(stream, limit):
+        if field_num in (1, 2) and wire_type == 2:  # SparseTensorProto.{values,indices}
+            length = _read_varint(stream, limit)
+            if length is None or stream.tell() + length > limit:
+                return
+            sub_end = stream.tell() + length
+            _scan_tensor_proto(stream, sub_end, locations)
+            stream.seek(sub_end)
+        elif not _skip_field(stream, wire_type, limit):
+            return
+
+
+def _scan_attribute_proto(stream: io.BufferedReader, limit: int, locations: set[str]) -> None:
+    for field_num, wire_type in _iter_fields(stream, limit):
+        if field_num in (5, 10) and wire_type == 2:  # AttributeProto.{t,tensors}
+            length = _read_varint(stream, limit)
+            if length is None or stream.tell() + length > limit:
+                return
+            sub_end = stream.tell() + length
+            _scan_tensor_proto(stream, sub_end, locations)
+            stream.seek(sub_end)
+        elif field_num in (6, 11) and wire_type == 2:  # AttributeProto.{g,graphs}
+            length = _read_varint(stream, limit)
+            if length is None or stream.tell() + length > limit:
+                return
+            sub_end = stream.tell() + length
+            _scan_graph_proto(stream, sub_end, locations)
+            stream.seek(sub_end)
+        elif not _skip_field(stream, wire_type, limit):
+            return
+
+
+def _scan_node_proto(stream: io.BufferedReader, limit: int, locations: set[str]) -> None:
+    for field_num, wire_type in _iter_fields(stream, limit):
+        if field_num == 5 and wire_type == 2:  # NodeProto.attribute
+            length = _read_varint(stream, limit)
+            if length is None or stream.tell() + length > limit:
+                return
+            sub_end = stream.tell() + length
+            _scan_attribute_proto(stream, sub_end, locations)
+            stream.seek(sub_end)
+        elif not _skip_field(stream, wire_type, limit):
+            return
+
+
+def _scan_graph_proto(stream: io.BufferedReader, limit: int, locations: set[str]) -> None:
+    for field_num, wire_type in _iter_fields(stream, limit):
+        if field_num == 1 and wire_type == 2:  # GraphProto.node
+            length = _read_varint(stream, limit)
+            if length is None or stream.tell() + length > limit:
+                return
+            sub_end = stream.tell() + length
+            _scan_node_proto(stream, sub_end, locations)
+            stream.seek(sub_end)
+        elif field_num == 5 and wire_type == 2:  # GraphProto.initializer
+            length = _read_varint(stream, limit)
+            if length is None or stream.tell() + length > limit:
+                return
+            sub_end = stream.tell() + length
+            _scan_tensor_proto(stream, sub_end, locations)
+            stream.seek(sub_end)
+        elif field_num == 15 and wire_type == 2:  # GraphProto.sparse_initializer
+            length = _read_varint(stream, limit)
+            if length is None or stream.tell() + length > limit:
+                return
+            sub_end = stream.tell() + length
+            _scan_sparse_tensor_proto(stream, sub_end, locations)
+            stream.seek(sub_end)
+        elif not _skip_field(stream, wire_type, limit):
+            return
+
+
+def _external_weight_locations(source: Path) -> list[str]:
+    """Read relative external-data paths recorded inside an ONNX ModelProto without loading raw tensors.
+
+    Streams protobuf fields with `seek()` over inline `raw_data`, so multi-gigabyte models inspect in
+    milliseconds without requiring the `onnx` package.
+    """
+    locations: set[str] = set()
+    file_size = source.stat().st_size
+    try:
+        with source.open("rb") as stream:
+            for field_num, wire_type in _iter_fields(stream, file_size):
+                if field_num == 7 and wire_type == 2:  # ModelProto.graph
+                    length = _read_varint(stream, file_size)
+                    if length is None or stream.tell() + length > file_size:
+                        break
+                    sub_end = stream.tell() + length
+                    _scan_graph_proto(stream, sub_end, locations)
+                    stream.seek(sub_end)
+                elif not _skip_field(stream, wire_type, file_size):
+                    break
+    except (OSError, UnicodeDecodeError):
+        return []
+    return sorted(locations)
+
+
+def _source_files(source: Path) -> list[tuple[str, Path]]:
+    """Return `(relative_key, resolved_path)` for the ONNX file and every referenced external data file."""
+    base = source.parent.resolve()
+    files: dict[str, Path] = {source.name: source}
+    for loc in _external_weight_locations(source):
+        candidate = (base / loc).resolve()
+        if not candidate.is_relative_to(base):
+            raise ValueError(f"ONNX external weight path {loc!r} escapes {base}")
+        rel = candidate.relative_to(base).as_posix()
+        files[rel] = candidate
+    conventional = source.with_name(source.name + "_data")
+    if conventional.is_file():
+        files.setdefault(conventional.name, conventional)
+    return sorted(files.items())
+
+
+def _source_file_stats(source: Path) -> list[dict[str, int | str]]:
+    entries: list[dict[str, int | str]] = []
+    for rel, path in _source_files(source):
+        stat = path.stat()
+        entries.append({"path": rel, "size": stat.st_size, "mtime_ns": stat.st_mtime_ns})
+    return entries
+
+
 def _file_digest(path: Path) -> str:
+    files = _source_files(path)
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(CHUNK_SIZE_BYTES), b""):
-            digest.update(chunk)
-    external = path.with_name(path.name + "_data")
-    if external.is_file():
-        with external.open("rb") as handle:
+    if len(files) == 1:
+        with files[0][1].open("rb") as handle:
+            for chunk in iter(lambda: handle.read(CHUNK_SIZE_BYTES), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    digest.update(b"onnx-multi-v1\0")
+    for rel, file_path in files:
+        header = rel.encode("utf-8")
+        digest.update(len(header).to_bytes(4, "big"))
+        digest.update(header)
+        stat = file_path.stat()
+        digest.update(stat.st_size.to_bytes(8, "big"))
+        with file_path.open("rb") as handle:
             for chunk in iter(lambda: handle.read(CHUNK_SIZE_BYTES), b""):
                 digest.update(chunk)
     return digest.hexdigest()
@@ -78,8 +300,9 @@ def _file_digest(path: Path) -> str:
 def _sidecar(source: Path, key: dict, precision: str, tf32: bool, workspace_mb: int | None) -> dict:
     """Everything worth knowing about a built plan, including the source model's provenance.
 
-    Written once per build, where a sha256 is negligible beside compiling an engine. `size`
-    and `mtime_ns` exist so a reader can detect a re-exported ONNX without re-hashing it.
+    Written once per build, where a sha256 is negligible beside compiling an engine. `source_files`
+    records `(path, size, mtime_ns)` for the `.onnx` graph and every referenced external weight
+    file so a reader can detect re-exports and modified external weights without re-hashing.
     """
     stat = source.stat()
     return dict(
@@ -87,10 +310,41 @@ def _sidecar(source: Path, key: dict, precision: str, tf32: bool, workspace_mb: 
         model_sha256=_file_digest(source),
         model_size=stat.st_size,
         model_mtime_ns=stat.st_mtime_ns,
+        source_files=_source_file_stats(source),
         precision=precision,
         tf32=tf32,
         workspace_mb=workspace_mb,
     )
+
+
+def _recorded_stats_match(source: Path, recorded_files: object) -> bool:
+    """Fast-path stat check over every file recorded at build time without re-parsing the ONNX."""
+    if not isinstance(recorded_files, list) or not recorded_files:
+        return False
+    base = source.parent.resolve()
+    saw_source = False
+    for entry in recorded_files:
+        if not isinstance(entry, dict):
+            return False
+        rel = entry.get("path")
+        if not isinstance(rel, str):
+            return False
+        candidate = (base / rel).resolve()
+        if not candidate.is_relative_to(base):
+            return False
+        try:
+            stat = candidate.stat()
+        except OSError:
+            return False
+        if stat.st_size != entry.get("size") or stat.st_mtime_ns != entry.get("mtime_ns"):
+            return False
+        if candidate == source:
+            saw_source = True
+    if not saw_source:
+        return False
+    conventional = source.with_name(source.name + "_data")
+    recorded_names = {entry["path"] for entry in recorded_files}
+    return not (conventional.is_file() and conventional.name not in recorded_names)
 
 
 def _check_reusable(
@@ -108,8 +362,10 @@ def _check_reusable(
     the plan or its sidecar was placed by hand under a generated name. Fail rather than serve
     an fp16 plan to a caller that asked for fp32.
 
-    A re-exported ONNX is caught by comparing size and mtime rather than re-reading
-    the file; the digest is only consulted if those already disagree.
+    A re-exported ONNX or modified external weight file is caught by comparing `(path, size,
+    mtime_ns)` across the graph and all referenced external weights; the digest is only computed
+    when those disagree (or when upgrading an older sidecar that lacks `source_files`). A digest
+    mismatch logs a warning and returns False so the stale plan is rebuilt automatically.
     """
     import logging
 
@@ -130,13 +386,14 @@ def _check_reusable(
                 f"{wanted!r} was requested. Delete the plan and rebuild, or pass force=True."
             )
 
-    stat = source.stat()
-    if recorded.get("model_size") != stat.st_size or recorded.get("model_mtime_ns") != stat.st_mtime_ns:
+    if not _recorded_stats_match(source, recorded.get("source_files")):
         if recorded["model_sha256"] != _file_digest(source):
-            raise RuntimeError(
-                f"{destination.name} was built from a different {source.name}. Delete the "
-                f"stale plan and rebuild, or pass force=True."
+            log.warning(
+                "%s is stale (%s or its external weights changed); rebuilding it",
+                destination.name,
+                source.name,
             )
+            return False
         log.debug("%s touched but unchanged; reusing %s", source.name, destination.name)
     return True
 
@@ -164,7 +421,6 @@ def build_cached_engine(
     """Build a fingerprinted plan, or reuse it. Explicit input_shapes build static profiles."""
     import fcntl
     import logging
-    import os
     import tempfile
 
     import tensorrt as trt
@@ -193,7 +449,17 @@ def build_cached_engine(
         parser = trt.OnnxParser(network, logger)
         if not parser.parse_from_file(str(source)):
             errors = "\n".join(str(parser.get_error(i)) for i in range(parser.num_errors))
-            raise RuntimeError(f"Cannot parse {source}:\n{errors}")
+            hint = ""
+            if _VC_PLUGIN_NAME in errors:
+                hint = (
+                    f"\n\nHint: {source.name} uses an op (such as `ai.onnx::RoiAlign` in "
+                    "`sam3_box_decoder.onnx`) whose TensorRT parser plugin lives in "
+                    f"`libnvinfer_vc_plugin.so.10`, which `tensorrt-cu13-libs` does not bundle. "
+                    f"Install `tensorrt-lean-cu13-libs=={trt.__version__}` (and put its "
+                    "`tensorrt_lean_libs/` directory on LD_LIBRARY_PATH) or install the matching "
+                    "`libnvinfer-vc-plugin10` package; see README.md §2.5."
+                )
+            raise RuntimeError(f"Cannot parse {source}:\n{errors}{hint}")
         config = builder.create_builder_config()
         if precision != "fp32":
             config.set_flag(trt.BuilderFlag.FP16 if precision == "fp16" else trt.BuilderFlag.BF16)

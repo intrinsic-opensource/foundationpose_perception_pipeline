@@ -40,7 +40,11 @@ import numpy as np
 PIPELINE_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PIPELINE_DIR / "src"))
 
-from foundationpose_perception_pipeline.config import add_config_argument, settings_from_argv  # noqa: E402
+from foundationpose_perception_pipeline.config import (  # noqa: E402
+    add_config_argument,
+    parse_cuda_device_id,
+    settings_from_argv,
+)
 
 # Tolerance on the recovered shift. A working engine lands well inside a pixel; 2 px is
 # deliberately loose, because a fixed-shape engine resamples the pair to its own input size and
@@ -93,6 +97,8 @@ def parse_args() -> argparse.Namespace:
         default=settings.depth.engine,
         help="TensorRT engine to verify. Defaults to depth.engine from the config profile.",
     )
+    parser.add_argument("--models-dir", type=Path, default=settings.models_dir)
+    parser.add_argument("--device", default="cuda", help="CUDA device ('cuda' or 'cuda:<id>').")
     parser.add_argument("--shift-px", type=int, default=24, help="Ground-truth disparity of the synthetic pair.")
     return parser.parse_args()
 
@@ -115,7 +121,11 @@ def main() -> None:
     # Load only after validating the requested path.
     from foundationpose_perception_pipeline.inference.stereo import load_engine, release_engines
 
-    engine = load_engine(str(engine_path.resolve()))
+    engine = load_engine(
+        str(engine_path.resolve()),
+        device_id=parse_cuda_device_id(args.device),
+        models_dir=args.models_dir,
+    )
     height, width = engine.fixed_hw or (DEFAULT_HEIGHT, DEFAULT_WIDTH)
     print(f"engine     : {engine_path.name}")
     print(f"input shape: {width}x{height} ({'fixed' if engine.fixed_hw else 'dynamic profile'})")

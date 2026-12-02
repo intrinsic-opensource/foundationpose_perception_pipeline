@@ -134,8 +134,14 @@ def parse_args() -> argparse.Namespace:
         help="Object names to look for. Omit to take the classes named in scene_gt.json, which "
              "is the only ground-truth read in this script.",
     )
-    parser.add_argument("--device", default="cuda")
-    parser.add_argument("--resolution", type=int, default=DEFAULT_SAM3_RESOLUTION)
+    parser.add_argument("--device", default="cuda", help="CUDA device for SAM3 and FoundationStereo ('cuda' or 'cuda:<id>').")
+    parser.add_argument(
+        "--resolution",
+        type=int,
+        choices=[DEFAULT_SAM3_RESOLUTION],
+        default=DEFAULT_SAM3_RESOLUTION,
+        help=f"Fixed SAM3 ONNX input size ({DEFAULT_SAM3_RESOLUTION}x{DEFAULT_SAM3_RESOLUTION}); retained for CLI compatibility.",
+    )
     parser.add_argument("--confidence-threshold", type=float, default=settings.detection.sam3_confidence_threshold)
     parser.add_argument("--sam3-refinement-policy", default=settings.refinement.policy)
     parser.add_argument("--refinement-low-miou", type=float, default=settings.refinement.low_miou)
@@ -277,7 +283,7 @@ def run_inference(args: argparse.Namespace) -> Path:
         from foundationpose_perception_pipeline.inference.sam3.trt_processor import Sam3TrtProcessor
 
         processor = Sam3TrtProcessor(
-            models_dir=args.sam3_models_dir,
+            models_dir=args.sam3_models_dir if args.sam3_models_dir is not None else settings.models_dir,
             resolution=args.resolution,
             device=args.device,
             confidence_threshold=args.confidence_threshold,
@@ -310,6 +316,7 @@ def run_inference(args: argparse.Namespace) -> Path:
                 scene_dir=scene_dir,
                 depth_dir=depth_dir,
                 args=args,
+                models_dir=settings.models_dir,
                 dataset=args.dataset,
                 scene_id=scene_id,
             )

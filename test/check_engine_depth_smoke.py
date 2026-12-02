@@ -36,6 +36,7 @@ sys.path.insert(0, str(PIPELINE_DIR / "src"))
 
 from foundationpose_perception_pipeline.config import (  # noqa: E402
     add_config_argument,
+    parse_cuda_device_id,
     settings_from_argv,
 )
 
@@ -63,6 +64,8 @@ def parse_args() -> argparse.Namespace:
              "interpreter and this process -- no subprocess and no second environment. "
              "Defaults to depth.engine from the config profile.",
     )
+    parser.add_argument("--models-dir", type=Path, default=settings.models_dir)
+    parser.add_argument("--device", default="cuda", help="CUDA device ('cuda' or 'cuda:<id>').")
     return parser.parse_args()
 
 
@@ -92,7 +95,11 @@ def check_engine(args) -> tuple[dict, np.ndarray]:
 
     result = scene_depth(
         scene_dir,
-        engine=load_engine(str(Path(args.engine).expanduser().resolve())),
+        engine=load_engine(
+            str(Path(args.engine).expanduser().resolve()),
+            device_id=parse_cuda_device_id(args.device),
+            models_dir=args.models_dir,
+        ),
         max_width=args.max_width,
     )
     return result.metadata, result.depth_m

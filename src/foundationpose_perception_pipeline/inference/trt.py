@@ -18,6 +18,30 @@ from foundationpose_perception_pipeline.inference.trt_build import build_cached_
 
 DEFAULT_DEVICE_ID: int = 0
 MIN_ALLOCATION_BYTES: int = 1
+BF16_DTYPE_TAG: str = "bfloat16"
+BF16_ITEMSIZE: int = 2
+
+
+def _fp32_to_bf16(arr: np.ndarray) -> np.ndarray:
+    """Convert a float32-compatible array to IEEE bfloat16 bit patterns (round-to-nearest-even)."""
+    bits = np.ascontiguousarray(arr, dtype=np.float32).view(np.uint32)
+    is_nan = (bits & 0x7FFFFFFF) > 0x7F800000
+    rounding = np.uint32(0x7FFF) + ((bits >> np.uint32(16)) & np.uint32(1))
+    rounded = np.where(is_nan, bits | np.uint32(0x00400000), bits + rounding)
+    return (rounded >> np.uint32(16)).astype(np.uint16)
+
+
+def _bf16_to_fp32(bits: np.ndarray) -> np.ndarray:
+    """Promote uint16 bfloat16 bit patterns back to float32."""
+    return (np.ascontiguousarray(bits, dtype=np.uint16).astype(np.uint32) << np.uint32(16)).view(np.float32)
+
+
+def _tensor_dtype_spec(trt_dtype: Any) -> tuple[np.dtype | str, int, bool]:
+    """Return `(dtype_token, itemsize, is_bf16)` without failing in `trt.nptype` on BF16."""
+    if trt_dtype == trt.DataType.BF16:
+        return BF16_DTYPE_TAG, BF16_ITEMSIZE, True
+    np_dtype = np.dtype(trt.nptype(trt_dtype))
+    return np_dtype, np_dtype.itemsize, False
 
 
 def _cuda_check(result: tuple[Any, ...]) -> Any:
@@ -38,7 +62,7 @@ class DeviceTensor:
 
     ptr: int
     shape: tuple[int, ...]
-    dtype: np.dtype
+    dtype: np.dtype | str
     owner: TRTEngine
     generation: int
 
@@ -123,7 +147,7 @@ class TRTEngine:
         self._generation += 1
         for name in self.input_names:
             value = feed_dict[name]
-            dtype = np.dtype(trt.nptype(self.engine.get_tensor_dtype(name)))
+            dtype, _, is_bf16 = _tensor_dtype_spec(self.engine.get_tensor_dtype(name))
             if isinstance(value, DeviceTensor):
                 value.validate()
                 if value.owner.device_id != self.device_id:
@@ -132,7 +156,7 @@ class TRTEngine:
                     raise ValueError(f"Input {name} expects {dtype}, got device tensor {value.dtype}")
                 shape, d_buf = value.shape, value.ptr
             else:
-                arr = np.ascontiguousarray(value, dtype=dtype)
+                arr = _fp32_to_bf16(value) if is_bf16 else np.ascontiguousarray(value, dtype=dtype)
                 shape = arr.shape
                 d_buf = self._get_buffer(name, arr.nbytes)
                 _cuda_check(cudart.cudaMemcpy(
@@ -144,18 +168,22 @@ class TRTEngine:
                 raise RuntimeError(f"Failed to bind input {name}")
 
         outputs: dict[str, np.ndarray | DeviceTensor] = {}
+        bf16_outputs: set[str] = set()
         for name in self.output_names:
             shape = tuple(self.context.get_tensor_shape(name))
             if any(dim < 0 for dim in shape):
                 raise ValueError(f"Unresolved output shape for {name}: {shape}")
-            dtype = np.dtype(trt.nptype(self.engine.get_tensor_dtype(name)))
-            d_buf = self._get_buffer(name, int(np.prod(shape)) * dtype.itemsize)
+            dtype, itemsize, is_bf16 = _tensor_dtype_spec(self.engine.get_tensor_dtype(name))
+            d_buf = self._get_buffer(name, int(np.prod(shape)) * itemsize)
             if not self.context.set_tensor_address(name, d_buf):
                 raise RuntimeError(f"Failed to bind output {name}")
-            outputs[name] = (
-                DeviceTensor(d_buf, shape, dtype, self, self._generation)
-                if device_outputs else np.empty(shape, dtype=dtype)
-            )
+            if device_outputs:
+                outputs[name] = DeviceTensor(d_buf, shape, dtype, self, self._generation)
+            elif is_bf16:
+                outputs[name] = np.empty(shape, dtype=np.uint16)
+                bf16_outputs.add(name)
+            else:
+                outputs[name] = np.empty(shape, dtype=dtype)
 
         if not self.context.execute_async_v3(self.stream):
             raise RuntimeError(f"TensorRT execution failed: {self.engine_path}")
@@ -168,22 +196,41 @@ class TRTEngine:
                 _cuda_check(cudart.cudaMemcpy(
                     out_arr.ctypes.data, d_buf, out_arr.nbytes, cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost
                 ))
+                if name in bf16_outputs:
+                    outputs[name] = _bf16_to_fp32(out_arr)
 
         return outputs
 
     def release(self) -> None:
         self._generation += 1
-        _cuda_check(cudart.cudaSetDevice(self.device_id))
-        for ptr, _ in self._buffers.values():
-            _cuda_check(cudart.cudaFree(ptr))
-        self._buffers.clear()
-        if hasattr(self, "stream") and self.stream:
-            _cuda_check(cudart.cudaStreamDestroy(self.stream))
-            self.stream = 0
+        first_error: Exception | None = None
 
-        self.context = None
-        self.engine = None
-        self._runtime = None
+        def _capture(fn: Any, *args: Any) -> None:
+            nonlocal first_error
+            try:
+                _cuda_check(fn(*args))
+            except Exception as exc:  # noqa: BLE001 -- drain every CUDA resource before re-raising
+                if first_error is None:
+                    first_error = exc
+
+        buffers = list(self._buffers.values())
+        self._buffers.clear()
+        stream = getattr(self, "stream", 0)
+        self.stream = 0
+        try:
+            if buffers or stream:
+                _capture(cudart.cudaSetDevice, self.device_id)
+            for ptr, _ in buffers:
+                _capture(cudart.cudaFree, ptr)
+            if stream:
+                _capture(cudart.cudaStreamDestroy, stream)
+        finally:
+            self.context = None
+            self.engine = None
+            self._runtime = None
+
+        if first_error is not None:
+            raise first_error
 
     def __del__(self) -> None:
         # Explicit release reports errors; destructors may run during CUDA teardown.

@@ -42,15 +42,20 @@ def main() -> None:
     image = make_synthetic_image()
 
     print("Using Pure TensorRT SAM 3 backend...")
+    from foundationpose_perception_pipeline.config import models_dir_default
     from foundationpose_perception_pipeline.inference.sam3.trt_processor import Sam3TrtProcessor
 
+    models_dir = args.sam3_models_dir if args.sam3_models_dir is not None else models_dir_default()
     processor = Sam3TrtProcessor(
-        models_dir=args.sam3_models_dir,
+        models_dir=models_dir,
         confidence_threshold=0.0,
         device=args.device,
     )
-    state = processor.set_image(image)
-    state = processor.set_text_prompt(prompt=args.prompt, state=state)
+    try:
+        state = processor.set_image(image)
+        state = processor.set_text_prompt(prompt=args.prompt, state=state)
+    finally:
+        processor.release()
     boxes = state["boxes"]
     scores = state["scores"]
     masks = state["masks"][:, 0] if "masks" in state and state["masks"] is not None else np.empty((0,))

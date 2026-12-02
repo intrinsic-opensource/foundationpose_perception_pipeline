@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from foundationpose_perception_pipeline.config import parse_cuda_device_id
 from foundationpose_perception_pipeline.inference.models import SAM3_MODELS, ModelPaths
 from foundationpose_perception_pipeline.inference.sam3.tokenizer import (
     BPE_VOCAB_FILENAME,
@@ -53,9 +54,10 @@ class Sam3TrtProcessor:
     ):
         if resolution != DEFAULT_SAM3_IMAGE_SIZE:
             raise ValueError(f"SAM3 exports use a fixed {DEFAULT_SAM3_IMAGE_SIZE}x{DEFAULT_SAM3_IMAGE_SIZE} input, got {resolution}")
-        if device != "cuda" and not (device.startswith("cuda:") and device[5:].isdigit()):
-            raise ValueError("TensorRT SAM3 requires cuda or cuda:<device_id>")
-        self.device_id = int(device.split(":")[1]) if ":" in device else DEFAULT_DEVICE_ID
+        try:
+            self.device_id = parse_cuda_device_id(device)
+        except ValueError as exc:
+            raise ValueError("TensorRT SAM3 requires cuda or cuda:<device_id>") from exc
         self.resolution = int(resolution)
         self.device = device
         self.confidence_threshold = confidence_threshold
@@ -104,7 +106,9 @@ class Sam3TrtProcessor:
             raise ValueError("Must call set_image before set_text_prompt")
 
         tokens_np = self.tokenizer.tokenize([prompt], context_length=DEFAULT_CONTEXT_LENGTH)
-        t_out = self.t_engine.infer({"input_ids": tokens_np}, device_outputs=True)
+        # Materialize text features as owned host arrays (~32 KiB) rather than borrowed device views
+        # so running a second prompt never expires an earlier prompt state's `lang_feat`/`lang_mask`.
+        t_out = self.t_engine.infer({"input_ids": tokens_np})
 
         # A new dict per prompt: `backbone_out` is shared with the image state and earlier prompts.
         state["backbone_out"] = {**state["backbone_out"], "lang_feat": t_out["lang_feat"], "lang_mask": t_out["lang_mask"]}
@@ -119,7 +123,7 @@ class Sam3TrtProcessor:
         lang_mask = v_out.get("lang_mask")
         if lang_feat is None or lang_mask is None:
             dummy = self.tokenizer.tokenize(["visual"], context_length=DEFAULT_CONTEXT_LENGTH)
-            t_out = self.t_engine.infer({"input_ids": dummy}, device_outputs=True)
+            t_out = self.t_engine.infer({"input_ids": dummy})
             lang_feat, lang_mask = t_out["lang_feat"], t_out["lang_mask"]
 
         state["backbone_out"] = {**v_out, "lang_feat": lang_feat, "lang_mask": lang_mask}
@@ -150,13 +154,16 @@ class Sam3TrtProcessor:
         scores = _sigmoid(pred_logits.reshape(-1))
         presence = _sigmoid(d_out["presence_logit"].reshape(-1)[0])
         scores *= presence
-        top_5_scores = sorted([f"{s:.4f}" for s in scores], reverse=True)[:5]
+        log_info = logger.isEnabledFor(logging.INFO)
         max_score = float(np.max(scores)) if len(scores) > 0 else 0.0
-        logger.info("[SAM3 Postprocess] BEFORE threshold filtering: count=%d, presence=%.4f, max_score=%.4f, top_5=%s", len(scores), presence, max_score, top_5_scores)
+        if log_info:
+            top_5_scores = [f"{s:.4f}" for s in np.sort(scores)[::-1][:5]]
+            logger.info("[SAM3 Postprocess] BEFORE threshold filtering: count=%d, presence=%.4f, max_score=%.4f, top_5=%s", len(scores), presence, max_score, top_5_scores)
 
         valid = scores > self.confidence_threshold
         if not np.any(valid):
-            logger.info("[SAM3 Postprocess] AFTER threshold filtering (threshold=%.4f): 0 / %d proposals survived (max raw score was %.4f)", self.confidence_threshold, len(scores), max_score)
+            if log_info:
+                logger.info("[SAM3 Postprocess] AFTER threshold filtering (threshold=%.4f): 0 / %d proposals survived (max raw score was %.4f)", self.confidence_threshold, len(scores), max_score)
             return (
                 np.zeros((0, 4), dtype=np.float32),
                 np.zeros((0,), dtype=np.float32),
@@ -166,8 +173,9 @@ class Sam3TrtProcessor:
         valid_boxes = pred_boxes[valid]
         valid_scores = scores[valid]
         valid_masks = pred_masks[valid]
-        surviving_scores = [f"{s:.4f}" for s in valid_scores]
-        logger.info("[SAM3 Postprocess] AFTER threshold filtering (threshold=%.4f): %d / %d proposals survived. Surviving scores: %s", self.confidence_threshold, len(valid_scores), len(scores), surviving_scores)
+        if log_info:
+            surviving_scores = [f"{s:.4f}" for s in valid_scores]
+            logger.info("[SAM3 Postprocess] AFTER threshold filtering (threshold=%.4f): %d / %d proposals survived. Surviving scores: %s", self.confidence_threshold, len(valid_scores), len(scores), surviving_scores)
 
         xyxy = np.zeros_like(valid_boxes)
         xyxy[:, 0] = (valid_boxes[:, 0] - valid_boxes[:, 2] / 2.0) * width

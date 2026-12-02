@@ -127,8 +127,18 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Output directory. Defaults to `pipeline/output/<dataset>`.",
     )
-    parser.add_argument("--device", default="cuda")
-    parser.add_argument("--resolution", type=int, default=DEFAULT_SAM3_RESOLUTION)
+    parser.add_argument(
+        "--device",
+        default="cuda",
+        help="CUDA device for SAM3 and FoundationStereo ('cuda' or 'cuda:<id>').",
+    )
+    parser.add_argument(
+        "--resolution",
+        type=int,
+        choices=[DEFAULT_SAM3_RESOLUTION],
+        default=DEFAULT_SAM3_RESOLUTION,
+        help=f"Fixed SAM3 ONNX input size ({DEFAULT_SAM3_RESOLUTION}x{DEFAULT_SAM3_RESOLUTION}); retained for CLI compatibility.",
+    )
     parser.add_argument(
         "--confidence-threshold",
         type=float,

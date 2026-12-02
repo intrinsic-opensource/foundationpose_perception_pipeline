@@ -646,11 +646,24 @@ def write_scene_depth(result: SceneDepth, out_dir: Path, save_vis: bool = False)
 
 def main(argv: list[str] | None = None) -> None:
     """One-scene CLI, for debugging and for running this path in its own process."""
+    from foundationpose_perception_pipeline.config import models_dir_default, parse_cuda_device_id
+
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--scene-dir", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
-    parser.add_argument("--engine", type=Path, default=None,
-                        help="ONNX or TensorRT plan; defaults to the stereo model under MODELS_DIR.")
+    parser.add_argument(
+        "--engine",
+        type=Path,
+        default=None,
+        help="ONNX or TensorRT plan; defaults to the conventional stereo model under --models-dir.",
+    )
+    parser.add_argument(
+        "--models-dir",
+        type=Path,
+        default=models_dir_default(),
+        help="Model root holding the stereo ONNX and engine_cache/ (overrides $PERCEPTION_PIPELINE_MODELS_DIR).",
+    )
+    parser.add_argument("--device", default="cuda", help="CUDA device ('cuda' or 'cuda:<index>').")
     parser.add_argument("--base-camera", type=int, default=0)
     parser.add_argument("--partner-camera", type=int, default=None, help="Override pair selection.")
     parser.add_argument("--max-width", type=int, default=DEFAULT_MAX_WIDTH)
@@ -670,7 +683,13 @@ def main(argv: list[str] | None = None) -> None:
 
     result = scene_depth(
         args.scene_dir,
-        engine=load_engine(args.engine, max_width=args.max_width, fixed_height=args.fixed_height),
+        engine=load_engine(
+            args.engine,
+            max_width=args.max_width,
+            fixed_height=args.fixed_height,
+            device_id=parse_cuda_device_id(args.device),
+            models_dir=args.models_dir,
+        ),
         base_camera=args.base_camera,
         partner_camera=args.partner_camera,
         max_width=args.max_width,

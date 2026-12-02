@@ -1,7 +1,7 @@
 # Architecture
 
 How the pipeline is put together and why. For installing, configuring and running it, see
-[README.md](README.md). Local setup/run procedures also live in `.agent/skills/`.
+[README.md](README.md). Local setup/run procedures also live in `skills/` (aliased at `.agents/skills/`).
 
 **Contents:** [Goal](#goal) · [Stage flow](#stage-flow) · [Layout](#layout) · [Environments](#the-environments) · [Model cache](#model-resolution-and-compilation) ·
 [GPU ownership](#gpu-buffer-ownership-and-stage-lifetime) ·
@@ -203,7 +203,7 @@ reprojection into the base camera.
 
 ### Model resolution and compilation
 
-`config.py` loads `models_dir` from defaults/profile YAML; `MODELS_DIR` overrides it.
+`config.py` loads `models_dir` from defaults/profile YAML; `PERCEPTION_PIPELINE_MODELS_DIR` overrides it.
 Relative paths resolve against the YAML file defining the value. `ModelPaths` centralizes
 the conventional filenames and always derives `engine_cache/` beneath the selected root:
 
@@ -243,19 +243,23 @@ Vision, text and mask-decoder plans build/load when the processor is constructed
 decoder builds/loads only on first refinement. The exporter uses upstream backbone and
 `forward_grounding` calls, actual feature shapes and a shared export helper. Separate grounding
 graphs retain the empty/non-empty prompt branches without dynamic zero-length TRT inputs.
-FP32 is the builder default, with TF32 allowed. Export-time ONNX checking validates exported graphs.
+FP32 is the builder default, with TF32 allowed (unlike upstream PyTorch SAM3, which runs under BF16
+autocast). Export-time ONNX checking validates exported graphs, and `export_sam3_to_onnx.py --verify`
+checks numerical parity against PyTorch when `onnxruntime` is installed.
 
 ### GPU buffer ownership and stage lifetime
 
 `inference/trt.py` owns execution contexts, streams and reusable device allocations. NumPy
 inputs are copied to the GPU. With `device_outputs=True`, outputs are borrowed `DeviceTensor`
-views, not host arrays. SAM3 vision and text features are bound directly to decoder inputs:
+views, not host arrays. SAM3 vision features stay on the GPU as `DeviceTensor` views shared across
+prompts for the active image, while text features (`lang_feat`/`lang_mask`, ~32 KiB) are returned
+as owned host arrays so evaluating a second prompt never expires an earlier prompt state:
 
 ```text
-CPU RGB/tokens -> vision/text engines -> GPU feature buffers -> mask/box decoder
-                                                               |
-                                                               v
-                                                    CPU boxes, scores, masks
+CPU RGB    -> vision engine -> GPU feature buffers (borrowed) -> mask/box decoder
+CPU tokens -> text engine   -> CPU text arrays (owned, ~32 KiB) -^    |
+                                                                      v
+                                                           CPU boxes, scores, masks
 ```
 
 Each view retains its producer and generation. A producer's next inference or release
@@ -470,7 +474,7 @@ All from `config/defaults.yaml`; every one is overridable per dataset via a prof
 | Pose error threshold / rate | `5.0` mm, `0.90` (what `max_vertex_error_meets_required_rate` reports against) |
 | SAM3 refinement policy | `replace_mid_nms06` (on) |
 | Proposal selection policy | `soft_global_v1` (on) |
-| Model directory | `../../models` relative to defaults.yaml; override with `models_dir` / `MODELS_DIR` |
+| Model directory | `../../models` relative to defaults.yaml; override with `models_dir` / `PERCEPTION_PIPELINE_MODELS_DIR` |
 | Depth model | `depth.engine` override, otherwise conventional stereo plan/ONNX under models_dir |
 | Stereo/SAM3 generated plans | `<models_dir>/engine_cache/<model-stem>__<fingerprint>.plan` |
 | FoundationStereo max width | `800` px |

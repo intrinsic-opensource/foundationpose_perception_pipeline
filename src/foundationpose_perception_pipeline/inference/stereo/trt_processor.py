@@ -42,10 +42,12 @@ class FoundationStereoTrtProcessor:
         max_width: int = DEFAULT_STEREO_MAX_WIDTH,
         fixed_height: int | None = None,
         device_id: int = DEFAULT_DEVICE_ID,
+        models_dir: Path | str | None = None,
     ):
+        self.models_dir = ModelPaths.configured(models_dir).root
         self.model_path = (
             Path(model_path).expanduser().resolve() if model_path is not None
-            else ModelPaths.configured().preferred(STEREO_MODEL)
+            else ModelPaths(self.models_dir).preferred(STEREO_MODEL)
         )
         self.engine_path = self.model_path
         self.engine = None
@@ -55,7 +57,7 @@ class FoundationStereoTrtProcessor:
         self.device_id = device_id
         self.fixed_hw = (fixed_height, max_width) if fixed_height is not None else None
         if self.model_path.suffix.lower() != ".onnx":
-            self.engine = TRTEngine(self.engine_path, device_id=device_id)
+            self.engine = TRTEngine(self.engine_path, device_id=device_id, models_dir=self.models_dir)
             shape = tuple(self.engine.engine.get_tensor_shape("left_image"))
             if any(dim < 0 for dim in shape):
                 minimum, _, maximum = self.engine.engine.get_tensor_profile_shape("left_image", 0)
@@ -90,12 +92,28 @@ class FoundationStereoTrtProcessor:
         feed = {"left_image": tensor_l, "right_image": tensor_r}
         if self.model_path.suffix.lower() == ".onnx" and self._input_shape != tensor_l.shape:
             if self.engine is not None:
+                logger.warning(
+                    "FoundationStereo input shape changed from %s to %s in ONNX mode; loading or "
+                    "compiling a new static plan (may take several minutes on a cache miss). "
+                    "For multi-rig datasets, prebuild a dynamic plan with "
+                    "`tools/build_stereo_engine.py --min HxW --opt HxW --max HxW`.",
+                    self._input_shape,
+                    tensor_l.shape,
+                )
                 self.engine.release()
                 self.engine = None
+            else:
+                logger.info(
+                    "Preparing static FoundationStereo TensorRT plan for %s at shape %s "
+                    "(first run on this shape compiles the engine and may take several minutes).",
+                    self.model_path.name,
+                    tensor_l.shape,
+                )
             self.engine = TRTEngine(
                 self.model_path,
                 input_shapes={name: value.shape for name, value in feed.items()},
                 device_id=self.device_id,
+                models_dir=self.models_dir,
             )
             self.engine_path = self.engine.engine_path
             self._input_shape = tensor_l.shape
@@ -122,11 +140,13 @@ def load_engine(
     max_width: int = DEFAULT_STEREO_MAX_WIDTH,
     fixed_height: int | None = None,
     device_id: int = DEFAULT_DEVICE_ID,
+    models_dir: Path | str | None = None,
 ) -> FoundationStereoTrtProcessor:
     """Load or reuse a FoundationStereo TensorRT processor."""
+    resolved_models_dir = ModelPaths.configured(models_dir).root
     path = (
         Path(engine_path).expanduser().resolve() if engine_path is not None
-        else ModelPaths.configured().preferred(STEREO_MODEL)
+        else ModelPaths(resolved_models_dir).preferred(STEREO_MODEL)
     )
     for eng in _LOADED_ENGINES:
         if (
@@ -134,6 +154,7 @@ def load_engine(
             and eng.max_width == max_width
             and eng.fixed_height == fixed_height
             and eng.device_id == device_id
+            and eng.models_dir == resolved_models_dir
         ):
             return eng
     proc = FoundationStereoTrtProcessor(
@@ -141,6 +162,7 @@ def load_engine(
         max_width=max_width,
         fixed_height=fixed_height,
         device_id=device_id,
+        models_dir=resolved_models_dir,
     )
     _LOADED_ENGINES.append(proc)
     return proc

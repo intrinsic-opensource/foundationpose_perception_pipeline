@@ -49,7 +49,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from foundationpose_perception_pipeline.config import add_config_argument, settings_from_argv
+from foundationpose_perception_pipeline.config import (
+    add_config_argument,
+    parse_cuda_device_id,
+    settings_from_argv,
+)
 from foundationpose_perception_pipeline.inference.models import STEREO_MODEL, ModelPaths
 from foundationpose_perception_pipeline.inference.stereo.build import (
     PRECISIONS,
@@ -115,7 +119,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     add_config_argument(parser)
     parser.add_argument("--onnx", type=Path, default=None,
-                        help="Stereo ONNX export; defaults to the conventional name under MODELS_DIR.")
+                        help="Stereo ONNX export; defaults to the conventional name under --models-dir.")
     parser.add_argument("--shape", type=str, default=None, help="Static input shape as HxW (multiple of 32)")
     parser.add_argument(
         "--shape-from-scene",
@@ -151,6 +155,7 @@ def main() -> None:
     )
     parser.add_argument("--models-dir", type=Path, default=settings.models_dir,
                         help="Model directory; compiled plans go in its engine_cache/ subdirectory.")
+    parser.add_argument("--device", default="cuda", help="CUDA device ('cuda' or 'cuda:<id>').")
     parser.add_argument("--force", action="store_true", help="Rebuild even if a matching engine exists.")
     args = parser.parse_args()
 
@@ -180,6 +185,7 @@ def main() -> None:
         models_dir=args.models_dir,
         workspace_mb=args.workspace_mb,
         tf32=not args.no_tf32,
+        device_id=parse_cuda_device_id(args.device),
         force=args.force,
     )
     print(path)
