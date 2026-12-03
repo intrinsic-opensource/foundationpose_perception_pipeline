@@ -32,10 +32,14 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class DetectionConfig:
-    """SAM3 proposal generation."""
+    """Segmentation proposal generation (SAM3 or CAD-guided)."""
 
     confidence_threshold: float
     resolution: int = 1008
+    segmentation_backend: str = "sam3"
+    cad_grid_size: int = 16
+    cad_top_k: int = 5
+    trt_precision: str = "fp16"
 
     @classmethod
     def from_args(cls, args: argparse.Namespace) -> DetectionConfig:
@@ -43,6 +47,10 @@ class DetectionConfig:
         return cls(
             confidence_threshold=float(args.confidence_threshold),
             resolution=int(getattr(args, "resolution", 1008)),
+            segmentation_backend=str(getattr(args, "segmentation_backend", "sam3")),
+            cad_grid_size=int(getattr(args, "cad_grid_size", 16)),
+            cad_top_k=int(getattr(args, "cad_top_k", 5)),
+            trt_precision=str(getattr(args, "trt_precision", "fp16")),
         )
 
 

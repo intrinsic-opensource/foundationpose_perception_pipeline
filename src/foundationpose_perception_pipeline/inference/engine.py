@@ -17,6 +17,7 @@ only ever a convenient place to find it.
 from __future__ import annotations
 
 import gc
+import inspect
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,17 @@ from typing import Any
 import numpy as np
 
 from foundationpose_perception_pipeline.inference.config import InferenceConfig
+
+
+def _set_image_accepts_depth(processor: Any) -> bool:
+    """Return True if ``processor.set_image`` accepts ``depth_m`` and ``camera_matrix`` kwargs."""
+    try:
+        params = inspect.signature(processor.set_image).parameters
+    except (TypeError, ValueError):
+        return True
+    if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()):
+        return True
+    return "depth_m" in params and "camera_matrix" in params
 
 
 @dataclass
@@ -106,10 +118,17 @@ class PoseEstimator:
         self.pose_registry.close()
         gc.collect()
 
-    def begin_scene(self, image: Any, depth_image_size: tuple[int, int]) -> dict[str, Any]:
+    def begin_scene(
+        self,
+        image: Any,
+        depth_image_size: tuple[int, int],
+        *,
+        depth_m: np.ndarray | None = None,
+        camera_matrix: np.ndarray | None = None,
+    ) -> dict[str, Any]:
         """Prepare for a new scene: size-check the pose context, embed the image once.
 
-        The SAM3 image embedding is computed once per scene and reused by every target in it,
+        The image embedding is computed once per scene and reused by every target in it,
         which is why this is a separate call rather than part of `run_target`.
         """
         if self._active_pose_image_size != depth_image_size:
@@ -117,6 +136,8 @@ class PoseEstimator:
             self._active_pose_image_size = depth_image_size
         if not self._retain_pose_context:
             self._active_target_obj_id = None
+        if hasattr(self.processor, "set_cad_prompt") and _set_image_accepts_depth(self.processor):
+            return dict(self.processor.set_image(image, depth_m=depth_m, camera_matrix=camera_matrix))
         return dict(self.processor.set_image(image))
 
     def end_scene(self) -> None:
@@ -153,10 +174,23 @@ class PoseEstimator:
             self._release()
             return self.pose_registry.get(self.dataset_root, target.dataset, target.obj_id, depth_image_size)
 
-    def propose(self, prompt: str, image_state: dict[str, Any]) -> tuple[np.ndarray, np.ndarray, np.ndarray, Any]:
-        """Run SAM3 for one text prompt against the scene's cached image embedding."""
+    def propose(
+        self,
+        prompt: str,
+        image_state: dict[str, Any],
+        *,
+        target: Any | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, Any]:
+        """Generate proposals for one target against the scene's cached image embedding."""
         prompt_state = dict(image_state)
-        prompt_state = self.processor.set_text_prompt(prompt=prompt, state=prompt_state)
+        if hasattr(self.processor, "set_cad_prompt") and target is not None:
+            vertices, faces = self.pose_renderer.mesh(target.dataset, target.obj_id)
+            cad_key = f"{target.dataset}:{target.obj_id}"
+            prompt_state = self.processor.set_cad_prompt(cad_key, vertices, faces, prompt_state)
+        else:
+            if hasattr(self.processor, "set_cad_prompt") and not hasattr(self.processor, "set_text_prompt"):
+                raise ValueError("CAD-guided segmentation requires target=... in PoseEstimator.propose()")
+            prompt_state = self.processor.set_text_prompt(prompt=prompt, state=prompt_state)
         return (
             prompt_state["boxes"],
             prompt_state["scores"],

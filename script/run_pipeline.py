@@ -71,6 +71,7 @@ from foundationpose_perception_pipeline.inference.depth import (
     add_backend_arguments,
     depth_backend_choices,
 )
+from foundationpose_perception_pipeline.inference.detect import SEGMENTATION_BACKENDS
 from foundationpose_perception_pipeline.inference.source import (
     add_source_arguments,
     depth_source_choices,
@@ -354,6 +355,36 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--fp-n-hypotheses", type=int, default=64)
     parser.add_argument("--fp-n-refine", type=int, default=3)
     parser.add_argument("--sam3-models-dir", type=Path, default=None, help="Directory containing exported SAM3 engines and vocabulary.")
+    parser.add_argument(
+        "--segmentation-backend",
+        choices=list(SEGMENTATION_BACKENDS),
+        default="sam3",
+        help="Segmentation backend for proposal generation ('sam3' or 'cad_sam21_tiny').",
+    )
+    parser.add_argument(
+        "--cad-models-dir",
+        type=Path,
+        default=None,
+        help="Directory containing exported CAD-guided segmentation ONNX/TensorRT models.",
+    )
+    parser.add_argument(
+        "--cad-grid-size",
+        type=int,
+        default=16,
+        help="AMG prompt grid resolution (N x N points) for CAD-guided segmentation.",
+    )
+    parser.add_argument(
+        "--cad-top-k",
+        type=int,
+        default=5,
+        help="Maximum proposals per target kept by CAD-guided segmentation.",
+    )
+    parser.add_argument(
+        "--trt-precision",
+        choices=["fp16", "bf16", "fp32"],
+        default="fp16",
+        help="TensorRT precision for CAD-guided segmentation engines.",
+    )
     parser.add_argument("--overwrite-depth", action="store_true")
     parser.add_argument("--overwrite-results", action="store_true")
     parser.add_argument("--max-scenes", type=int, default=None)
