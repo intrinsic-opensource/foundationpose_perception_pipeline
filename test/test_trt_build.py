@@ -8,8 +8,11 @@ Runs without a GPU via ``PYTHONPATH=src python -m unittest discover -s test``.
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import json
 import os
+import stat as stat_mod
 import sys
 import tempfile
 import types
@@ -168,37 +171,182 @@ class TrtBuildCacheTest(unittest.TestCase):
         sidecar.write_text(json.dumps(trt_build._sidecar(onnx, key, "fp32", True, None)), encoding="utf-8")
 
         # Fast-path hit without recomputing sha256.
-        with patch.object(trt_build, "_digest_files", side_effect=AssertionError("should not hash on hit")):
+        with patch.object(trt_build, "_digest_files_with_legacy", side_effect=AssertionError("should not hash on hit")):
             self.assertTrue(trt_build._check_reusable(plan, onnx, "fp32", True, None))
 
         # Touching mtime without changing content reuses and refreshes sidecar stats.
         st = ext.stat()
         os.utime(ext, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
         self.assertTrue(trt_build._check_reusable(plan, onnx, "fp32", True, None))
-        with patch.object(trt_build, "_digest_files", side_effect=AssertionError("should not re-hash after refresh")):
+        with patch.object(
+            trt_build, "_digest_files_with_legacy", side_effect=AssertionError("should not re-hash after refresh")
+        ):
             self.assertTrue(trt_build._check_reusable(plan, onnx, "fp32", True, None))
 
-        # Legacy sidecar (no source_files) verifies once, backfills source_files, then hits fast path.
-        legacy = json.loads(sidecar.read_text(encoding="utf-8"))
-        legacy.pop("source_files", None)
-        sidecar.write_text(json.dumps(legacy), encoding="utf-8")
-        self.assertTrue(trt_build._check_reusable(plan, onnx, "fp32", True, None))
-        self.assertIn("source_files", json.loads(sidecar.read_text(encoding="utf-8")))
-        with patch.object(trt_build, "_digest_files", side_effect=AssertionError("should hit fast path after backfill")):
-            self.assertTrue(trt_build._check_reusable(plan, onnx, "fp32", True, None))
+        # Legacy sidecar for a custom (non-.onnx_data) external weight file only hashed the .onnx
+        # prior to 445d06d, so it must trigger a one-time rebuild rather than trust unhashed weights.
+        legacy_custom = json.loads(sidecar.read_text(encoding="utf-8"))
+        legacy_custom.pop("source_files", None)
+        legacy_custom["model_sha256"] = hashlib.sha256(onnx.read_bytes()).hexdigest()
+        sidecar.write_text(json.dumps(legacy_custom), encoding="utf-8")
+        with self.assertLogs(trt_build.__name__, level="WARNING") as logs:
+            self.assertFalse(trt_build._check_reusable(plan, onnx, "fp32", True, None))
+        self.assertTrue(any("stale" in msg for msg in logs.output))
 
-        # Read-only cache directory fails best-effort refresh silently without rejecting a valid plan.
-        legacy = json.loads(sidecar.read_text(encoding="utf-8"))
-        legacy.pop("source_files", None)
-        sidecar.write_text(json.dumps(legacy), encoding="utf-8")
-        with patch("tempfile.mkstemp", side_effect=PermissionError("read-only")):
-            self.assertTrue(trt_build._check_reusable(plan, onnx, "fp32", True, None))
-
-        # Mutating the external weight file (even leaving .onnx untouched!) triggers rebuild warning.
+        # Restore current sidecar, then verify mutating the external weight file triggers rebuild.
+        sidecar.write_text(json.dumps(trt_build._sidecar(onnx, key, "fp32", True, None)), encoding="utf-8")
         ext.write_bytes(b"weights-v2")
         with self.assertLogs(trt_build.__name__, level="WARNING") as logs:
             self.assertFalse(trt_build._check_reusable(plan, onnx, "fp32", True, None))
         self.assertTrue(any("stale" in msg for msg in logs.output))
+
+    def test_legacy_onnx_data_sidecar_migration(self) -> None:
+        onnx = self.root / "net.onnx"
+        ext = self.root / "net.onnx_data"
+        onnx_bytes = _make_external_onnx(["net.onnx_data"])
+        ext_bytes = b"legacy-weights-v1"
+        onnx.write_bytes(onnx_bytes)
+        ext.write_bytes(ext_bytes)
+
+        plan = self.root / "engine_cache" / "net__legacy.plan"
+        plan.parent.mkdir(parents=True)
+        plan.write_bytes(b"plan-v1")
+        sidecar = plan.with_suffix(".plan.json")
+        legacy_digest = hashlib.sha256(onnx_bytes + ext_bytes).hexdigest()
+        st = onnx.stat()
+        legacy_meta = {
+            "profiles": {},
+            "tensorrt": "10.16.1.11",
+            "gpu": "TestGPU",
+            "precision": "fp32",
+            "tf32": True,
+            "workspace_mb": None,
+            "model_sha256": legacy_digest,
+            "model_size": st.st_size,
+            "model_mtime_ns": st.st_mtime_ns,
+        }
+        sidecar.write_text(json.dumps(legacy_meta), encoding="utf-8")
+
+        # Genuine pre-445d06d sidecar matches in one pass and upgrades to onnx-multi-v1 + source_files.
+        self.assertTrue(trt_build._check_reusable(plan, onnx, "fp32", True, None))
+        upgraded = json.loads(sidecar.read_text(encoding="utf-8"))
+        self.assertEqual(upgraded["model_sha256"], trt_build._file_digest(onnx))
+        self.assertNotEqual(upgraded["model_sha256"], legacy_digest)
+        self.assertEqual([e["path"] for e in upgraded["source_files"]], ["net.onnx", "net.onnx_data"])
+        with patch.object(
+            trt_build, "_digest_files_with_legacy", side_effect=AssertionError("should hit fast path after upgrade")
+        ):
+            self.assertTrue(trt_build._check_reusable(plan, onnx, "fp32", True, None))
+
+        # Mutated external weights against a legacy sidecar trigger a rebuild.
+        sidecar.write_text(json.dumps(legacy_meta), encoding="utf-8")
+        ext.write_bytes(b"legacy-weights-v2")
+        with self.assertLogs(trt_build.__name__, level="WARNING") as logs:
+            self.assertFalse(trt_build._check_reusable(plan, onnx, "fp32", True, None))
+        self.assertTrue(any("stale" in msg for msg in logs.output))
+
+    def test_concurrent_reexport_during_refresh_does_not_poison_sidecar(self) -> None:
+        onnx = self.root / "net.onnx"
+        ext = self.root / "net.onnx_data"
+        onnx.write_bytes(_make_external_onnx(["net.onnx_data"]))
+        ext.write_bytes(b"weights-v1")
+
+        key = {"profiles": {}, "tensorrt": "10.16.1.11", "gpu": "TestGPU", "precision": "fp32", "tf32": True, "workspace_mb": None}
+        plan = self.root / "engine_cache" / "net__race.plan"
+        plan.parent.mkdir(parents=True)
+        plan.write_bytes(b"plan-v1")
+        sidecar = plan.with_suffix(".plan.json")
+        initial = trt_build._sidecar(onnx, key, "fp32", True, None)
+        sidecar.write_text(json.dumps(initial), encoding="utf-8")
+
+        # Touch mtime to force digest check, then overwrite weights right after hashing completes.
+        st = ext.stat()
+        os.utime(ext, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+        real_digest = trt_build._digest_files_with_legacy
+
+        def _racy_digest(*args, **kwargs):
+            result = real_digest(*args, **kwargs)
+            ext.write_bytes(b"weights-v2-longer")
+            return result
+
+        with patch.object(trt_build, "_digest_files_with_legacy", side_effect=_racy_digest):
+            self.assertTrue(trt_build._check_reusable(plan, onnx, "fp32", True, None))
+
+        # Sidecar must NOT record v2's stats with v1's digest; next lookup must reject stale plan.
+        self.assertEqual(json.loads(sidecar.read_text(encoding="utf-8")), initial)
+        with self.assertLogs(trt_build.__name__, level="WARNING") as logs:
+            self.assertFalse(trt_build._check_reusable(plan, onnx, "fp32", True, None))
+        self.assertTrue(any("stale" in msg for msg in logs.output))
+
+        # Same guard in _sidecar(): if weights keep changing during hashing, omit source_files.
+        counter = {"n": 0}
+        real_single_digest = trt_build._digest_files
+
+        def _racy_build_digest(files):
+            counter["n"] += 1
+            res = real_single_digest(files)
+            ext.write_bytes(f"weights-moving-{counter['n']}".encode())
+            return res
+
+        with patch.object(trt_build, "_digest_files", side_effect=_racy_build_digest):
+            meta = trt_build._sidecar(onnx, key, "fp32", True, None)
+        self.assertNotIn("source_files", meta)
+        self.assertIn("model_sha256", meta)
+
+    def test_read_only_engine_cache_reuses_valid_plan_via_build_cached_engine(self) -> None:
+        onnx = self.root / "m.onnx"
+        onnx.write_bytes(b"single-file-v1")
+        fake_trt, calls = _make_fake_trt(serialized=b"PLAN-DATA")
+        with (
+            patch.dict(sys.modules, {"tensorrt": fake_trt}),
+            patch.object(trt_build, "_environment", return_value=("10.16.1.11", "TestGPU")),
+        ):
+            plan = trt_build.build_cached_engine(onnx, models_dir=self.root)
+            self.assertEqual(calls["builds"], 1)
+            cache_dir = plan.parent
+            sidecar = plan.with_suffix(".plan.json")
+
+            # Remove the .lock file and make the cache directory read-only when non-root.
+            plan.with_suffix(".lock").unlink(missing_ok=True)
+            if os.geteuid() != 0:
+                try:
+                    cache_dir.chmod(stat_mod.S_IRUSR | stat_mod.S_IXUSR)
+                    reused = trt_build.build_cached_engine(onnx, models_dir=self.root)
+                    self.assertEqual(reused, plan)
+                    self.assertEqual(calls["builds"], 1)
+
+                    # Legacy single-file sidecar (no source_files) also succeeds without failing refresh.
+                    cache_dir.chmod(stat_mod.S_IRWXU)
+                    legacy = json.loads(sidecar.read_text(encoding="utf-8"))
+                    legacy.pop("source_files", None)
+                    sidecar.write_text(json.dumps(legacy), encoding="utf-8")
+                    cache_dir.chmod(stat_mod.S_IRUSR | stat_mod.S_IXUSR)
+                    reused = trt_build.build_cached_engine(onnx, models_dir=self.root)
+                    self.assertEqual(reused, plan)
+                    self.assertEqual(calls["builds"], 1)
+
+                    # Stale plan on a read-only cache fails with PermissionError instead of silently reusing.
+                    onnx.write_bytes(b"single-file-v2")
+                    with (
+                        self.assertLogs(trt_build.__name__, level="WARNING"),
+                        self.assertRaises(PermissionError),
+                    ):
+                        trt_build.build_cached_engine(onnx, models_dir=self.root)
+                finally:
+                    cache_dir.chmod(stat_mod.S_IRWXU)
+                onnx.write_bytes(b"single-file-v1")
+
+            # Exercise EROFS branch regardless of uid.
+            real_open = Path.open
+
+            def _erofs_lock(self_path: Path, *args, **kwargs):
+                if self_path.suffix == ".lock":
+                    raise OSError(errno.EROFS, "Read-only file system")
+                return real_open(self_path, *args, **kwargs)
+
+            with patch.object(Path, "open", _erofs_lock):
+                self.assertEqual(trt_build.build_cached_engine(onnx, models_dir=self.root), plan)
+                self.assertEqual(calls["builds"], 1)
 
     def test_external_weight_path_traversal_rejected(self) -> None:
         onnx = self.root / "evil.onnx"

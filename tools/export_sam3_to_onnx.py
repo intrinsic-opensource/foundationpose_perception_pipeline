@@ -148,9 +148,9 @@ def export_component(
 ):
     """Export from real upstream output shapes.
 
-    `torch.onnx.export` already validates the graph it writes, so no separate `onnx.checker`
-    pass runs here and the `onnx` package is not needed to export. Pass `verify=True` to compare
-    exported graph outputs numerically against PyTorch via `onnxruntime`.
+    PyTorch 2.10's TorchScript exporter (`dynamo=False`) imports `onnx` (install via
+    `uv sync --inexact --extra export`). No separate `onnx.checker` pass runs here; pass
+    `verify=True` to compare exported graph outputs numerically against PyTorch via `onnxruntime`.
     """
     wrapper.eval()
     with torch.inference_mode():

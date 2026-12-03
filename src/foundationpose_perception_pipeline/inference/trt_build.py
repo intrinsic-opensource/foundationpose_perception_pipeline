@@ -8,10 +8,12 @@ GPU dependencies are imported only when a build or cache lookup is requested.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import json
 import os
+from contextlib import suppress
 from pathlib import Path
 
 from foundationpose_perception_pipeline.inference.models import ModelPaths
@@ -268,21 +270,40 @@ def _source_files(source: Path) -> list[tuple[str, Path]]:
     return sorted(files.items())
 
 
-def _stats_for_files(files: list[tuple[str, Path]]) -> list[dict[str, int | str]]:
-    entries: list[dict[str, int | str]] = []
+_FileStatEntry = dict[str, int | str]
+_FileIdentity = tuple[tuple[str, int, int, int, int, int], ...]
+_READ_ONLY_ERRNOS = frozenset({errno.EACCES, errno.EPERM, errno.EROFS})
+
+
+def _snapshot_files(files: list[tuple[str, Path]]) -> tuple[list[_FileStatEntry], _FileIdentity]:
+    """Capture `(sidecar_entries, strict_identity)` before or after hashing to detect mid-hash writes."""
+    entries: list[_FileStatEntry] = []
+    ident: list[tuple[str, int, int, int, int, int]] = []
     for rel, path in files:
         stat = path.stat()
         entries.append({"path": rel, "size": stat.st_size, "mtime_ns": stat.st_mtime_ns})
-    return entries
+        ident.append((rel, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+    return entries, tuple(ident)
 
 
-def _digest_files(files: list[tuple[str, Path]]) -> str:
+def _digest_files_with_legacy(
+    files: list[tuple[str, Path]], source: Path | None = None, *, include_legacy: bool = False
+) -> tuple[str, str | None]:
+    """Compute the canonical digest and (optionally) the pre-`source_files` raw concat digest in one pass."""
     digest = hashlib.sha256()
     if len(files) == 1:
         with files[0][1].open("rb") as handle:
             for chunk in iter(lambda: handle.read(CHUNK_SIZE_BYTES), b""):
                 digest.update(chunk)
-        return digest.hexdigest()
+        return digest.hexdigest(), None
+
+    want_legacy = (
+        include_legacy
+        and source is not None
+        and len(files) == 2
+        and [rel for rel, _ in files] == [source.name, source.name + "_data"]
+    )
+    legacy = hashlib.sha256() if want_legacy else None
     digest.update(b"onnx-multi-v1\0")
     for rel, file_path in files:
         header = rel.encode("utf-8")
@@ -293,7 +314,13 @@ def _digest_files(files: list[tuple[str, Path]]) -> str:
         with file_path.open("rb") as handle:
             for chunk in iter(lambda: handle.read(CHUNK_SIZE_BYTES), b""):
                 digest.update(chunk)
-    return digest.hexdigest()
+                if legacy is not None:
+                    legacy.update(chunk)
+    return digest.hexdigest(), (legacy.hexdigest() if legacy is not None else None)
+
+
+def _digest_files(files: list[tuple[str, Path]]) -> str:
+    return _digest_files_with_legacy(files)[0]
 
 
 def _file_digest(path: Path) -> str:
@@ -301,31 +328,35 @@ def _file_digest(path: Path) -> str:
 
 
 def _refresh_sidecar_stats(
-    sidecar: Path, recorded: dict, source: Path, files: list[tuple[str, Path]]
+    sidecar: Path,
+    recorded: dict,
+    source_name: str,
+    entries: list[_FileStatEntry],
+    *,
+    model_sha256: str | None = None,
 ) -> None:
-    """Persist refreshed stat metadata atomically after a digest match (best-effort)."""
+    """Persist pre-captured stat metadata atomically after a verified digest match (best-effort)."""
     import tempfile
 
-    try:
-        stat = source.stat()
-        updated = dict(
-            recorded,
-            model_size=stat.st_size,
-            model_mtime_ns=stat.st_mtime_ns,
-            source_files=_stats_for_files(files),
-        )
-        payload = json.dumps(updated, indent=2)
-    except OSError:
+    source_entry = next((entry for entry in entries if entry["path"] == source_name), None)
+    if source_entry is None:
         return
+    updated = dict(
+        recorded,
+        model_sha256=model_sha256 or recorded["model_sha256"],
+        model_size=source_entry["size"],
+        model_mtime_ns=source_entry["mtime_ns"],
+        source_files=entries,
+    )
+    payload = json.dumps(updated, indent=2)
     temporary: str | None = None
     try:
-        fd, temporary = tempfile.mkstemp(dir=sidecar.parent, suffix=".plan.json.tmp")
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-        os.replace(temporary, sidecar)
-        temporary = None
-    except OSError:
-        pass
+        with suppress(OSError):
+            fd, temporary = tempfile.mkstemp(dir=sidecar.parent, suffix=".plan.json.tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+            os.replace(temporary, sidecar)
+            temporary = None
     finally:
         if temporary is not None:
             Path(temporary).unlink(missing_ok=True)
@@ -337,19 +368,32 @@ def _sidecar(source: Path, key: dict, precision: str, tf32: bool, workspace_mb: 
     Written once per build, where a sha256 is negligible beside compiling an engine. `source_files`
     records `(path, size, mtime_ns)` for the `.onnx` graph and every referenced external weight
     file so a reader can detect re-exports and modified external weights without re-hashing.
+    Stats are captured before hashing and confirmed unchanged afterward so a concurrent overwrite
+    never pairs new stats with an old digest.
     """
-    files = _source_files(source)
-    stat = source.stat()
-    return dict(
+    entries: list[_FileStatEntry] | None = None
+    digest = ""
+    for _ in range(2):
+        files = _source_files(source)
+        before_entries, before_ident = _snapshot_files(files)
+        digest = _digest_files(files)
+        _, after_ident = _snapshot_files(files)
+        if before_ident == after_ident:
+            entries = before_entries
+            break
+    source_entry = next((e for e in (entries or ()) if e["path"] == source.name), None)
+    payload: dict = dict(
         key,
-        model_sha256=_digest_files(files),
-        model_size=stat.st_size,
-        model_mtime_ns=stat.st_mtime_ns,
-        source_files=_stats_for_files(files),
+        model_sha256=digest,
         precision=precision,
         tf32=tf32,
         workspace_mb=workspace_mb,
     )
+    if entries is not None and source_entry is not None:
+        payload["model_size"] = source_entry["size"]
+        payload["model_mtime_ns"] = source_entry["mtime_ns"]
+        payload["source_files"] = entries
+    return payload
 
 
 def _recorded_stats_match(source: Path, recorded_files: object) -> bool:
@@ -424,15 +468,33 @@ def _check_reusable(
 
     if not _recorded_stats_match(source, recorded.get("source_files")):
         files = _source_files(source)
-        if recorded["model_sha256"] != _digest_files(files):
+        before_entries, before_ident = _snapshot_files(files)
+        is_legacy = "source_files" not in recorded
+        new_digest, legacy_digest = _digest_files_with_legacy(files, source, include_legacy=is_legacy)
+        matched_new = recorded["model_sha256"] == new_digest
+        matched_legacy = (
+            not matched_new
+            and legacy_digest is not None
+            and recorded["model_sha256"] == legacy_digest
+        )
+        if not (matched_new or matched_legacy):
             log.warning(
                 "%s is stale (%s or its external weights changed); rebuilding it",
                 destination.name,
                 source.name,
             )
             return False
-        _refresh_sidecar_stats(sidecar, recorded, source, files)
-        log.debug("%s touched or legacy sidecar verified; refreshed stats for %s", source.name, destination.name)
+        try:
+            _, after_ident = _snapshot_files(files)
+        except OSError:
+            after_ident = None
+        if after_ident == before_ident:
+            _refresh_sidecar_stats(
+                sidecar, recorded, source.name, before_entries, model_sha256=new_digest
+            )
+            log.debug("%s touched or legacy sidecar verified; refreshed stats for %s", source.name, destination.name)
+        else:
+            log.debug("%s changed during digest verification; skipping sidecar refresh for %s", source.name, destination.name)
     return True
 
 
@@ -469,15 +531,25 @@ def build_cached_engine(
     source = Path(onnx_path).expanduser().resolve()
     key = _key_spec(profiles, precision, device_id, tf32, workspace_mb)
     destination = _destination(source, key, models_dir)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with destination.with_suffix(".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if (
+    def _can_reuse() -> bool:
+        return bool(
             not force
             and destination.is_file()
             and destination.stat().st_size
             and _check_reusable(destination, source, precision, tf32, workspace_mb)
-        ):
+        )
+
+    if not destination.parent.is_dir():
+        destination.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        lock_handle = destination.with_suffix(".lock").open("a")
+    except OSError as exc:
+        if (isinstance(exc, PermissionError) or exc.errno in _READ_ONLY_ERRNOS) and _can_reuse():
+            return destination
+        raise
+    with lock_handle as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if _can_reuse():
             return destination
         logging.getLogger(__name__).info("Building TensorRT engine %s from %s", destination, source)
         logger = trt.Logger(trt.Logger.WARNING)

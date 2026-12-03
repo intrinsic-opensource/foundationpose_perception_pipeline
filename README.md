@@ -263,11 +263,13 @@ rig or fitting requirements change.
 
 ### 2.5 Export and build SAM3
 
-The checkout/checkpoint in §2.2 are needed for export, not TensorRT inference. Export writes
-ONNX through `torch.onnx`, so the default `uv sync` already has everything the exporter needs.
-Export into the configured model directory:
+The checkout/checkpoint in §2.2 are needed for export, not TensorRT inference. PyTorch 2.10's
+TorchScript exporter (`dynamo=False`) imports `onnx`, which is declared under the optional
+`export` extra so runtime installs do not pull it in. Install it (with `--inexact` to keep the
+editable `sam3` checkout from §2.2) and export into the configured model directory:
 
 ```bash
+uv sync --inexact --extra export
 python tools/export_sam3_to_onnx.py --config <profile> --checkpoint /path/to/sam3.pt
 ```
 

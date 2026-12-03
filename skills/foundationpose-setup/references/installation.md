@@ -111,10 +111,12 @@ If these move, use consistent `--fp-library`, `--fp-refine-model-path`, and
 
 ## SAM3 ONNX export and box-decoder plugin
 
-Export the four static batch-one ONNX graphs and copy `bpe_simple_vocab_16e6.txt.gz` into your
-model directory (requires a CUDA GPU):
+Install the optional `export` extra (`onnx`, required by PyTorch 2.10's `torch.onnx.export` even
+with `dynamo=False`), then export the four static batch-one ONNX graphs and copy
+`bpe_simple_vocab_16e6.txt.gz` into your model directory (requires a CUDA GPU):
 
 ```bash
+uv sync --inexact --extra export
 ./.venv/bin/python tools/export_sam3_to_onnx.py --config <profile> --checkpoint /path/to/sam3.pt
 ```
 
