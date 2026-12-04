@@ -1,0 +1,457 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""3D geometric pre-filtering, masked crop preparation, and SAM-6D ISM + MUSE proposal scoring.
+
+Scores class-agnostic scene mask proposals against a ``CadTemplateBank`` using three complementary
+cues weighted by the proposal mask quality prior:
+- Semantic similarity ``S_sem``: top-m CLS-token cosine similarity against CAD templates.
+- Appearance similarity ``S_app``: bidirectional foreground patch matching against top-m views.
+- Geometric consistency ``S_geo``: 3D PCA extent consistency from back-projected depth pixels.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
+
+import cv2
+import numpy as np
+
+from foundationpose_perception_pipeline.inference.cad_seg.amg import SceneProposals
+from foundationpose_perception_pipeline.inference.cad_seg.templates import (
+    CadTemplateBank,
+    crop_and_normalize_masked_rgb,
+    l2_normalize,
+)
+
+# Multi-cue score weights: iou_prior^ALPHA * (W_SEM * S_sem + W_APP * S_app + W_GEO * S_geo).
+SCORE_IOU_ALPHA: float = 0.25
+SCORE_WEIGHT_SEM: float = 0.425
+SCORE_WEIGHT_APP: float = 0.425
+SCORE_WEIGHT_GEO: float = 0.15
+TOP_TEMPLATE_VIEWS: int = 5
+
+_MAX_DEPTH_SAMPLE_POINTS: int = 4096
+_MIN_DEPTH_POINTS: int = 3
+# 5th-to-95th percentile covers 90% of a uniform linear span; dividing corrects the bias.
+_PERCENTILE_SPAN_FACTOR: float = 0.90
+_GEO_LOG_SIGMA: float = 0.50
+
+
+def _compute_3d_pca_extents(
+    ys: np.ndarray,
+    xs: np.ndarray,
+    depth_vals: np.ndarray,
+    camera_matrix: np.ndarray,
+) -> np.ndarray | None:
+    """Back-project masked depth pixels and return robust 5th-95th percentile PCA 3D spans."""
+    if depth_vals.size < _MIN_DEPTH_POINTS:
+        return None
+
+    if depth_vals.size > _MAX_DEPTH_SAMPLE_POINTS:
+        idx = np.linspace(0, depth_vals.size - 1, _MAX_DEPTH_SAMPLE_POINTS, dtype=np.int64)
+        ys = ys[idx]
+        xs = xs[idx]
+        depth_vals = depth_vals[idx]
+
+    # Trim depth outliers (e.g. mask bleed onto a distant background wall) before PCA.
+    z_lo, z_hi = np.percentile(depth_vals, (5.0, 95.0))
+    inlier = (depth_vals >= z_lo) & (depth_vals <= z_hi)
+    if int(np.count_nonzero(inlier)) >= _MIN_DEPTH_POINTS:
+        ys = ys[inlier]
+        xs = xs[inlier]
+        depth_vals = depth_vals[inlier]
+
+    fx = float(camera_matrix[0, 0])
+    fy = float(camera_matrix[1, 1])
+    cx = float(camera_matrix[0, 2])
+    cy = float(camera_matrix[1, 2])
+    if abs(fx) < 1e-9 or abs(fy) < 1e-9:
+        return None
+
+    z = depth_vals.astype(np.float64, copy=False)
+    x = (xs.astype(np.float64) - cx) * z / fx
+    y = (ys.astype(np.float64) - cy) * z / fy
+    pts = np.stack([x, y, z], axis=-1)
+
+    centered = pts - pts.mean(axis=0, keepdims=True)
+    cov = (centered.T @ centered) / max(1, pts.shape[0])
+    _, eigvecs = np.linalg.eigh(cov)
+    proj = centered @ eigvecs
+
+    pca_lo, pca_hi = np.percentile(proj, (5.0, 95.0), axis=0)
+    pca_spans = np.sort(np.maximum((pca_hi - pca_lo) / _PERCENTILE_SPAN_FACTOR, 0.0))
+
+    axis_lo, axis_hi = np.percentile(centered, (5.0, 95.0), axis=0)
+    axis_spans = np.sort(np.maximum((axis_hi - axis_lo) / _PERCENTILE_SPAN_FACTOR, 0.0))
+
+    # Compare the two dominant 2.5D spans (mid * max) to avoid degenerate-eigenvalue 45-deg bloat.
+    pca_area = float(pca_spans[1] * pca_spans[2])
+    axis_area = float(axis_spans[1] * axis_spans[2])
+    return (pca_spans if pca_area < axis_area else axis_spans).astype(np.float64)
+
+
+def _geometric_consistency_score(
+    obs_extents: np.ndarray,
+    cad_extents: np.ndarray,
+) -> float:
+    """Score consistency of 2.5D observed extents against the best matching CAD principal plane."""
+    obs_mid = float(obs_extents[1])
+    obs_max = float(obs_extents[2])
+    e0, e1, e2 = (float(cad_extents[0]), float(cad_extents[1]), float(cad_extents[2]))
+
+    candidate_pairs = [(e0, e1), (e0, e2), (e1, e2)]
+    best_err: float | None = None
+    for a, b in candidate_pairs:
+        if b <= 1e-6:
+            continue
+        if a > 1e-6 and obs_mid > 1e-6:
+            err = 0.5 * (
+                abs(math.log(obs_mid / a)) + abs(math.log(max(obs_max, 1e-6) / b))
+            )
+        else:
+            err = abs(math.log(max(obs_max, 1e-6) / b))
+        if best_err is None or err < best_err:
+            best_err = err
+
+    if best_err is None:
+        return 0.5
+    return float(np.clip(math.exp(-best_err / _GEO_LOG_SIGMA), 0.0, 1.0))
+
+
+def prefilter_by_3d_extent(
+    masks: np.ndarray,
+    *,
+    depth_m: np.ndarray | None,
+    camera_matrix: np.ndarray | None,
+    cad_extents_m: np.ndarray,
+    cad_diameter_m: float,
+    min_scale: float = 0.35,
+    max_scale: float = 1.65,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Filter proposals whose back-projected 3D extent grossly disagrees with the CAD model.
+
+    Back-projects valid depth pixels inside each mask via ``camera_matrix``, estimates robust
+    5th-95th percentile 3D spans along PCA axes, rejects masks whose visible scale falls outside
+    ``[min_scale, max_scale]`` relative to the CAD extents/diameter, and computes a geometric
+    consistency score in ``[0, 1]``.
+
+    When ``depth_m`` or ``camera_matrix`` is ``None`` (or CAD dimensions are degenerate), all
+    masks are retained with a neutral ``0.5`` geometric score.
+
+    Args:
+        masks: Candidate binary masks of shape ``(M, H, W)``.
+        depth_m: Optional scene depth map in meters, shape ``(Hd, Wd)``.
+        camera_matrix: Optional 3x3 pinhole camera intrinsics matching ``depth_m``.
+        cad_extents_m: Ascending CAD principal extents ``(min, mid, max)`` in meters, shape ``(3,)``.
+        cad_diameter_m: Maximum 3D diameter of the CAD mesh in meters.
+        min_scale: Minimum tolerated ratio of observed extent to CAD reference extent.
+        max_scale: Maximum tolerated ratio of observed extent to CAD reference extent.
+
+    Returns:
+        Tuple ``(keep_indices [K] int64, geo_scores [K] float32)``.
+    """
+    masks_arr = np.asarray(masks, dtype=bool)
+    num_masks = masks_arr.shape[0]
+    if num_masks == 0:
+        return np.zeros((0,), dtype=np.int64), np.zeros((0,), dtype=np.float32)
+
+    cad_ext = np.sort(np.asarray(cad_extents_m, dtype=np.float64).reshape(3))
+    cad_max = float(cad_ext[2])
+    cad_mid = float(cad_ext[1]) if cad_ext[1] > 1e-6 else cad_max
+    cad_diam = float(cad_diameter_m)
+
+    if depth_m is None or camera_matrix is None or cad_max <= 1e-6 or cad_diam <= 1e-6:
+        return (
+            np.arange(num_masks, dtype=np.int64),
+            np.full((num_masks,), 0.5, dtype=np.float32),
+        )
+
+    depth_arr = np.asarray(depth_m, dtype=np.float32)
+    k_mat = np.asarray(camera_matrix, dtype=np.float64)
+    if depth_arr.ndim != 2 or k_mat.shape != (3, 3):
+        return (
+            np.arange(num_masks, dtype=np.int64),
+            np.full((num_masks,), 0.5, dtype=np.float32),
+        )
+
+    dh, dw = depth_arr.shape
+    mh, mw = masks_arr.shape[1], masks_arr.shape[2]
+    needs_resize = (mh, mw) != (dh, dw)
+
+    keep_indices: list[int] = []
+    geo_scores: list[float] = []
+
+    for idx in range(num_masks):
+        mask_i = masks_arr[idx]
+        if needs_resize:
+            mask_d = cv2.resize(mask_i.astype(np.uint8), (dw, dh), interpolation=cv2.INTER_NEAREST) > 0
+        else:
+            mask_d = mask_i
+
+        ys, xs = np.nonzero(mask_d)
+        if ys.size < _MIN_DEPTH_POINTS:
+            continue
+        z_vals = depth_arr[ys, xs]
+        valid = np.isfinite(z_vals) & (z_vals > 0.0)
+        ys = ys[valid]
+        xs = xs[valid]
+        z_vals = z_vals[valid]
+
+        obs_ext = _compute_3d_pca_extents(ys, xs, z_vals, k_mat)
+        if obs_ext is None:
+            continue
+
+        obs_max = float(obs_ext[2])
+        obs_diag = float(np.linalg.norm(obs_ext))
+
+        if obs_max < min_scale * cad_mid:
+            continue
+        if obs_max > max_scale * cad_max or obs_diag > max_scale * cad_diam:
+            continue
+
+        keep_indices.append(idx)
+        geo_scores.append(_geometric_consistency_score(obs_ext, cad_ext))
+
+    return (
+        np.asarray(keep_indices, dtype=np.int64),
+        np.asarray(geo_scores, dtype=np.float32),
+    )
+
+
+def prepare_masked_crops(
+    rgb: np.ndarray,
+    masks: np.ndarray,
+    boxes_xyxy: np.ndarray,
+    *,
+    crop_size: int = 224,
+    patch_grid: int = 16,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build ImageNet-normalized masked square crops and patch foreground masks for proposals.
+
+    Args:
+        rgb: Scene RGB image of shape ``(H, W, 3)``.
+        masks: Proposal binary masks of shape ``(K, H, W)``.
+        boxes_xyxy: Proposal pixel bounding boxes ``[x0, y0, x1, y1]``, shape ``(K, 4)``.
+        crop_size: Output crop spatial resolution.
+        patch_grid: Side length of the patch token grid.
+
+    Returns:
+        Tuple of ``(crops_nchw [K, 3, crop_size, crop_size] float32,
+        patch_fg_masks [K, patch_grid * patch_grid] bool)``.
+    """
+    masks_arr = np.asarray(masks, dtype=bool)
+    boxes_arr = np.asarray(boxes_xyxy, dtype=np.float32)
+    num_crops = masks_arr.shape[0]
+    if num_crops == 0:
+        return (
+            np.zeros((0, 3, crop_size, crop_size), dtype=np.float32),
+            np.zeros((0, patch_grid * patch_grid), dtype=bool),
+        )
+
+    crops = np.empty((num_crops, 3, crop_size, crop_size), dtype=np.float32)
+    patch_fg_masks = np.empty((num_crops, patch_grid * patch_grid), dtype=bool)
+    for idx in range(num_crops):
+        crop_chw, fg_mask = crop_and_normalize_masked_rgb(
+            rgb,
+            masks_arr[idx],
+            boxes_arr[idx],
+            crop_size=crop_size,
+            patch_grid=patch_grid,
+        )
+        crops[idx] = crop_chw
+        patch_fg_masks[idx] = fg_mask
+    return crops, patch_fg_masks
+
+
+def _compute_appearance_scores(
+    prop_patches: np.ndarray,
+    prop_fg_masks: np.ndarray,
+    tmpl_patches: np.ndarray,
+    tmpl_fg_masks: np.ndarray,
+    top_view_indices: np.ndarray,
+) -> np.ndarray:
+    """Compute bidirectional foreground patch cosine similarity over top-m template views."""
+    num_props = prop_patches.shape[0]
+    s_app = np.zeros((num_props,), dtype=np.float32)
+
+    for k in range(num_props):
+        p_fg = prop_fg_masks[k]
+        if not np.any(p_fg):
+            continue
+        p_feats = prop_patches[k, p_fg]  # (Np, D)
+
+        best_view_sim = 0.0
+        for view_idx in top_view_indices[k].tolist():
+            t_fg = tmpl_fg_masks[view_idx]
+            if not np.any(t_fg):
+                continue
+            t_feats = tmpl_patches[view_idx, t_fg]  # (Nt, D)
+            sim_mat = p_feats @ t_feats.T  # (Np, Nt)
+            p2t = float(sim_mat.max(axis=1).mean())
+            t2p = float(sim_mat.max(axis=0).mean())
+            view_sim = 0.5 * (p2t + t2p)
+            if view_sim > best_view_sim:
+                best_view_sim = view_sim
+
+        s_app[k] = float(np.clip(best_view_sim, 0.0, 1.0))
+
+    return s_app
+
+
+def score_proposals_for_cad(
+    proposals: SceneProposals,
+    rgb: np.ndarray,
+    template_bank: CadTemplateBank,
+    encode_crops_fn: Callable[[np.ndarray], tuple[np.ndarray, np.ndarray]],
+    *,
+    depth_m: np.ndarray | None = None,
+    camera_matrix: np.ndarray | None = None,
+    confidence_threshold: float = 0.2,
+    top_k: int = 5,
+    feature_cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] | None = None,
+    batch_size: int = 64,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Score scene proposals against a CAD template bank with SAM-6D ISM + MUSE cues.
+
+    Runs 3D extent pre-filtering, encodes surviving proposal crops via ``encode_crops_fn`` (reusing
+    entries already present in ``feature_cache`` across multi-target prompts on the same scene),
+    combines semantic CLS similarity, dense foreground patch appearance similarity, 3D geometric
+    consistency, and mask IoU prior, then filters by ``confidence_threshold`` and returns up to
+    ``top_k`` proposals sorted by descending score.
+
+    Args:
+        proposals: Class-agnostic ``SceneProposals`` for the current scene image.
+        rgb: Scene RGB image of shape ``(H, W, 3)``.
+        template_bank: Target object's ``CadTemplateBank``.
+        encode_crops_fn: Callable mapping ``float32[B, 3, 224, 224]`` to
+            ``(cls_tokens [B, D], patch_tokens [B, P, D])``.
+        depth_m: Optional depth map in meters, shape ``(Hd, Wd)``.
+        camera_matrix: Optional 3x3 camera intrinsics matching ``depth_m``.
+        confidence_threshold: Minimum combined score to retain a proposal.
+        top_k: Maximum number of proposals to return.
+        feature_cache: Optional dict keyed by proposal index storing
+            ``(cls_token [D], patch_tokens [P, D], patch_fg_mask [P])`` so repeated calls on the
+            same scene encode each proposal only once.
+        batch_size: Maximum batch size passed to ``encode_crops_fn``.
+
+    Returns:
+        Tuple ``(boxes_xyxy [N, 4] float32, scores [N] float32, masks [N, H, W] bool)`` sorted
+        descending by score.
+
+    Raises:
+        ValueError: If ``batch_size`` is not positive.
+    """
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be positive, got {batch_size}")
+
+    img_h, img_w = proposals.masks.shape[1], proposals.masks.shape[2]
+    empty_result = (
+        np.zeros((0, 4), dtype=np.float32),
+        np.zeros((0,), dtype=np.float32),
+        np.zeros((0, img_h, img_w), dtype=bool),
+    )
+
+    num_total = proposals.masks.shape[0]
+    if num_total == 0 or top_k <= 0 or template_bank.cls_tokens.shape[0] == 0:
+        return empty_result
+
+    keep_indices, geo_scores = prefilter_by_3d_extent(
+        proposals.masks,
+        depth_m=depth_m,
+        camera_matrix=camera_matrix,
+        cad_extents_m=template_bank.extents_m,
+        cad_diameter_m=template_bank.diameter_m,
+    )
+    if keep_indices.size == 0:
+        return empty_result
+
+    num_patches = template_bank.patch_fg_masks.shape[1]
+    patch_grid = round(math.sqrt(num_patches))
+    if patch_grid * patch_grid != num_patches:
+        raise ValueError(f"template_bank patch count {num_patches} is not a perfect square")
+
+    # Determine which surviving proposals still need DINOv2 feature extraction.
+    if feature_cache is not None:
+        missing_indices = np.array(
+            [int(i) for i in keep_indices if int(i) not in feature_cache],
+            dtype=np.int64,
+        )
+    else:
+        missing_indices = keep_indices
+
+    computed: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    if missing_indices.size > 0:
+        crops_nchw, fg_masks = prepare_masked_crops(
+            rgb,
+            proposals.masks[missing_indices],
+            proposals.boxes_xyxy[missing_indices],
+            crop_size=224,
+            patch_grid=patch_grid,
+        )
+        cls_chunks: list[np.ndarray] = []
+        patch_chunks: list[np.ndarray] = []
+        for start in range(0, missing_indices.size, batch_size):
+            batch = np.ascontiguousarray(crops_nchw[start : start + batch_size], dtype=np.float32)
+            cls_b, patch_b = encode_crops_fn(batch)
+            cls_chunks.append(np.asarray(cls_b, dtype=np.float32))
+            patch_chunks.append(np.asarray(patch_b, dtype=np.float32))
+
+        cls_all = l2_normalize(np.concatenate(cls_chunks, axis=0), axis=-1)
+        patch_all = l2_normalize(np.concatenate(patch_chunks, axis=0), axis=-1)
+
+        for local_i, prop_idx in enumerate(missing_indices.tolist()):
+            entry = (cls_all[local_i], patch_all[local_i], fg_masks[local_i])
+            if feature_cache is not None:
+                feature_cache[prop_idx] = entry
+            else:
+                computed[prop_idx] = entry
+
+    source = feature_cache if feature_cache is not None else computed
+    prop_cls = np.stack([source[int(i)][0] for i in keep_indices], axis=0)
+    prop_patches = np.stack([source[int(i)][1] for i in keep_indices], axis=0)
+    prop_fg_masks = np.stack([source[int(i)][2] for i in keep_indices], axis=0)
+
+    tmpl_cls = l2_normalize(template_bank.cls_tokens, axis=-1)
+    tmpl_patches = l2_normalize(template_bank.patch_tokens, axis=-1)
+    num_views = tmpl_cls.shape[0]
+    top_m = min(TOP_TEMPLATE_VIEWS, num_views)
+
+    # Semantic cue: mean of top-m CLS cosine similarities.
+    cls_sim = prop_cls @ tmpl_cls.T  # (K, V)
+    top_view_indices = np.argsort(-cls_sim, axis=1)[:, :top_m]
+    row_arange = np.arange(cls_sim.shape[0])[:, None]
+    s_sem = np.clip(cls_sim[row_arange, top_view_indices].mean(axis=1), 0.0, 1.0).astype(np.float32)
+
+    # Appearance cue: dense bidirectional foreground patch matching against top-m views.
+    s_app = _compute_appearance_scores(
+        prop_patches,
+        prop_fg_masks,
+        tmpl_patches,
+        template_bank.patch_fg_masks,
+        top_view_indices,
+    )
+
+    iou_prior = np.clip(proposals.iou_scores[keep_indices], 0.0, 1.0).astype(np.float32)
+    combined = (
+        np.power(iou_prior, SCORE_IOU_ALPHA)
+        * (
+            SCORE_WEIGHT_SEM * s_sem
+            + SCORE_WEIGHT_APP * s_app
+            + SCORE_WEIGHT_GEO * geo_scores
+        )
+    ).astype(np.float32)
+
+    passing = np.nonzero(combined >= confidence_threshold)[0]
+    if passing.size == 0:
+        return empty_result
+
+    sorted_local = passing[np.argsort(-combined[passing], kind="mergesort")][:top_k]
+    selected_prop_indices = keep_indices[sorted_local]
+
+    return (
+        np.ascontiguousarray(proposals.boxes_xyxy[selected_prop_indices], dtype=np.float32),
+        np.ascontiguousarray(combined[sorted_local], dtype=np.float32),
+        np.ascontiguousarray(proposals.masks[selected_prop_indices], dtype=bool),
+    )

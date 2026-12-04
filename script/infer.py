@@ -91,7 +91,9 @@ inject_external_paths(REPO_ROOT, FOUNDATIONPOSE_ROOT_DEFAULT)
 
 from foundationpose_perception_pipeline.inference.config import InferenceConfig  # noqa: E402
 from foundationpose_perception_pipeline.inference.detect import (  # noqa: E402
+    SEGMENTATION_BACKENDS,
     base_text_state_from_prompt_state,
+    create_segmentation_processor,
 )
 from foundationpose_perception_pipeline.inference.pose import run_foundationpose_for_proposals  # noqa: E402
 from foundationpose_perception_pipeline.inference.refine import apply_sam3_refinement  # noqa: E402
@@ -197,6 +199,36 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--collected-root", type=Path, default=settings.dataset.collected_depth_root)
     parser.add_argument("--sam3-models-dir", type=Path, default=None, help="Directory containing exported SAM3 engines and vocabulary.")
     parser.add_argument(
+        "--segmentation-backend",
+        choices=list(SEGMENTATION_BACKENDS),
+        default="sam3",
+        help="Segmentation backend for proposal generation ('sam3' or 'cad_sam21_tiny').",
+    )
+    parser.add_argument(
+        "--cad-models-dir",
+        type=Path,
+        default=None,
+        help="Directory containing exported CAD-guided segmentation ONNX/TensorRT models.",
+    )
+    parser.add_argument(
+        "--cad-grid-size",
+        type=int,
+        default=16,
+        help="AMG prompt grid resolution (N x N points) for CAD-guided segmentation.",
+    )
+    parser.add_argument(
+        "--cad-top-k",
+        type=int,
+        default=5,
+        help="Maximum proposals per target kept by CAD-guided segmentation.",
+    )
+    parser.add_argument(
+        "--trt-precision",
+        choices=["fp16", "bf16", "fp32"],
+        default="fp16",
+        help="TensorRT precision for CAD-guided segmentation engines.",
+    )
+    parser.add_argument(
         "--no-overlays",
         action="store_true",
         help="Skip diagnostic overlay images. They need no ground truth -- they draw proposals "
@@ -280,13 +312,26 @@ def run_inference(args: argparse.Namespace) -> Path:
         )
         setup.callback(pose_registry.close)
 
-        from foundationpose_perception_pipeline.inference.sam3.trt_processor import Sam3TrtProcessor
+        segmentation_backend = str(getattr(args, "segmentation_backend", "sam3"))
+        if segmentation_backend == "sam3":
+            seg_models_dir = (
+                args.sam3_models_dir if args.sam3_models_dir is not None else settings.models_dir
+            )
+        else:
+            cad_models_dir = getattr(args, "cad_models_dir", None)
+            seg_models_dir = cad_models_dir if cad_models_dir is not None else settings.models_dir
 
-        processor = Sam3TrtProcessor(
-            models_dir=args.sam3_models_dir if args.sam3_models_dir is not None else settings.models_dir,
+        processor = create_segmentation_processor(
+            segmentation_backend,
+            models_dir=seg_models_dir,
             resolution=args.resolution,
             device=args.device,
             confidence_threshold=args.confidence_threshold,
+            precision=str(getattr(args, "trt_precision", "fp16")),
+            grid_size=int(getattr(args, "cad_grid_size", 16)),
+            top_k=int(getattr(args, "cad_top_k", 5)),
+            min_depth_m=getattr(args, "min_working_distance_m", None),
+            max_depth_m=getattr(args, "max_working_distance_m", None),
         )
         setup.callback(processor.release)
         pose_estimator = PoseEstimator(
@@ -328,7 +373,12 @@ def run_inference(args: argparse.Namespace) -> Path:
             depth_h, depth_w = depth_m.shape
             depth_image_size = (depth_w, depth_h)
             pose_image_np = np.asarray(image.resize(depth_image_size, Image.Resampling.BILINEAR), dtype=np.uint8)
-            image_state = pose_estimator.begin_scene(image, depth_image_size)
+            image_state = pose_estimator.begin_scene(
+                image,
+                depth_image_size,
+                depth_m=depth_m.astype(np.float32),
+                camera_matrix=camera_matrix,
+            )
 
             specs = explicit_specs or object_specs_for_scene(
                 dataset_dir=dataset_dir,
@@ -344,7 +394,9 @@ def run_inference(args: argparse.Namespace) -> Path:
             scene_loop_started = time.perf_counter()
             for spec in specs:
                 target = _Target(dataset=args.dataset, scene_id=scene_id, im_id=0, obj_id=spec.obj_id)
-                raw_boxes, raw_scores, raw_masks, base_text_state = pose_estimator.propose(spec.prompt, image_state)
+                raw_boxes, raw_scores, raw_masks, base_text_state = pose_estimator.propose(
+                    spec.prompt, image_state, target=target
+                )
                 inference = pose_estimator.run_target(
                     config=inference_config,
                     target=target,
@@ -503,6 +555,16 @@ def run_inference(args: argparse.Namespace) -> Path:
                 "dataset": args.dataset,
                 "scenes": scene_ids,
                 "objects": [spec.object_key for spec in explicit_specs] if explicit_specs else "from scene_gt.json",
+                "segmentation_backend": segmentation_backend,
+                **(
+                    {
+                        "cad_grid_size": int(getattr(args, "cad_grid_size", 16)),
+                        "cad_top_k": int(getattr(args, "cad_top_k", 5)),
+                        "trt_precision": str(getattr(args, "trt_precision", "fp16")),
+                    }
+                    if segmentation_backend != "sam3"
+                    else {}
+                ),
                 "sam3_refinement_policy": args.sam3_refinement_policy,
                 "proposal_selection_policy": args.proposal_selection_policy,
                 "rerank_cutoff": args.rerank_cutoff,
