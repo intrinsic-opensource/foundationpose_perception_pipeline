@@ -1,24 +1,25 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
-"""BPE tokenizer for SAM 3 text prompts, reimplemented in NumPy.
+# SPDX-FileCopyrightText: Copyright (c) 2021 OpenAI
+# SPDX-FileCopyrightText: Copyright (c) 2012-2021 Gabriel Ilharco, Mitchell Wortsman, Nicholas Carlini, Rohan Taori, Achal Dave, Vaishaal Shankar, John Miller, Hongseok Namkoong, Hannaneh Hajishirzi, Ali Farhadi, Ludwig Schmidt
+# SPDX-License-Identifier: Apache-2.0 AND MIT
+"""NumPy byte-level BPE tokenizer matching SAM 3's text prompt tokenization.
 
-Its own module, not part of `trt_processor`, because nothing here touches TensorRT, CUDA or
-torch: this is string handling, and keeping it separate is what lets it be read and reviewed
-without the inference stack alongside it.
+Adapted from OpenAI CLIP's ``clip/simple_tokenizer.py`` and OpenCLIP's
+``src/open_clip/tokenizer.py`` (both MIT-licensed; see ``THIRD_PARTY_NOTICES.md`` §1 for
+full copyright and license notices), with ``torch`` and ``iopath`` replaced by ``numpy``
+and stdlib ``gzip`` so the TensorRT runtime path stays free of PyTorch. Modifications for
+this repository are contributed under Apache-2.0.
 
-Upstream's tokenizer (`sam3/model/tokenizer_ve.py`, revision `96914d2`) is deliberately not
-reused. It imports `torch` and returns tensors, which would put torch back on a runtime path
-where every stage is otherwise a TensorRT engine; it needs `iopath` purely to open a local
-`.gz`; it cannot be installed from PyPI, so reusing it means shipping the gated `sam3` checkout
-to every deployment box; and it is covered by the Meta SAM License rather than Apache-2.0, so
-vendoring it would put a Meta-licensed file on the runtime path of an Apache-2.0 library. This
-is therefore an independent reimplementation written against SAM3's published tokenizer
-behaviour, and the only SAM3 artifact involved is the BPE vocabulary itself, obtained separately
-and disclosed in THIRD_PARTY_NOTICES.md §1.
+Upstream SAM3's own ``sam3/model/tokenizer_ve.py`` (revision ``96914d2``) likewise derives
+from OpenCLIP and OpenAI CLIP; this module retains only the default ``clean="lower"`` path
+used by SAM3's image encoder and produces identical token IDs as ``np.int64`` arrays. The
+BPE vocabulary file (``bpe_simple_vocab_16e6.txt.gz``) is not included in this repository
+and is obtained separately (see ``THIRD_PARTY_NOTICES.md`` §4).
 
-The consequence to keep in mind: because this is a reimplementation rather than a copy, upstream
-drift is silent. It does not raise -- it shifts token ids, and therefore detections.
+Because token IDs are not coupled to an imported ``sam3`` checkout at runtime, upstream
+tokenizer drift would silently shift IDs; ``test/test_tokenizer.py`` checks golden prompt
+outputs against revision ``96914d2``.
 """
 
 from __future__ import annotations
@@ -89,18 +90,17 @@ def _clean_lower(text: str) -> str:
 
 
 class Sam3TextTokenizer:
-    """NumPy BPE tokenizer for SAM3 text prompts, matching upstream's ids exactly.
+    """NumPy BPE tokenizer for SAM3 text prompts, adapted from OpenAI CLIP / OpenCLIP (MIT).
 
-    Corresponds to upstream's `SimpleTokenizer` (`sam3/model/tokenizer_ve.py`), reimplemented
-    rather than copied for the reasons in this module's docstring. It loads upstream's
-    `bpe_simple_vocab_16e6.txt.gz`, applies the same `regex` split pattern, and runs the same
-    cleaning chain (`_clean_lower`), so the same prompt produces the same ids -- returned as an
-    `np.int64` array instead of a `torch.Tensor`.
+    Matches ``SimpleTokenizer`` in upstream ``sam3/model/tokenizer_ve.py`` using the
+    separately obtained ``bpe_simple_vocab_16e6.txt.gz`` vocabulary, the CLIP ``regex`` split
+    pattern, and the ``_clean_lower`` chain (``ftfy`` + double ``html.unescape`` + whitespace
+    normalization + lowercase), returning an ``np.int64`` array instead of a ``torch.Tensor``.
 
     `context_length` defaults to 32 to match upstream: `VETextEncoder.__init__` defaults to 32 and
     `sam3.model_builder._create_text_encoder` does not override it, so `VETextEncoder.forward`
     always calls the tokenizer with `context_length=32`. The `DEFAULT_CONTEXT_LENGTH = 77` in
-    upstream's tokenizer module is a fallback that SAM3's image model never reaches.
+    CLIP/upstream's tokenizer module is a fallback that SAM3's image model never reaches.
     """
 
     def __init__(self, bpe_path: Path | str, context_length: int = DEFAULT_CONTEXT_LENGTH):

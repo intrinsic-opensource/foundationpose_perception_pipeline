@@ -279,6 +279,11 @@ builds two of its caches with a hardcoded `device="cuda"`, so a CPU model fails 
 tracing. Select a GPU with `CUDA_VISIBLE_DEVICES`. Pass `--verify` (requires `onnxruntime`) to
 numerically check each exported ONNX graph against PyTorch.
 
+> **Artifact licensing:** Exported ONNX graphs, compiled TensorRT plans, and the copied
+> `bpe_simple_vocab_16e6.txt.gz` vocabulary are derived from SAM3 and are **not** covered by this
+> repository's Apache-2.0 license. Exporting does not change their upstream license terms; review
+> [§8](#8-licenses) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) before redistributing them.
+
 The exporter calls upstream backbone and grounding forwards, uses actual feature shapes and
 sequence-first text features, and copies the matching BPE vocabulary. It produces four static,
 batch-one graphs: vision encoder, text encoder, text mask decoder and single-box decoder.

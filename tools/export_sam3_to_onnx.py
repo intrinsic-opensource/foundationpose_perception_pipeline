@@ -1,22 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-FileCopyrightText: Copyright (c) Meta Platforms, Inc. and affiliates.
-# SPDX-License-Identifier: LicenseRef-Meta-SAM
-#
-# UNLIKE THE REST OF THIS REPOSITORY, THIS FILE IS NOT APACHE-2.0.
-#
-# `_exportable_geometry_forward` below is adapted from SAM3's own geometry-prompt forward pass
-# (facebookresearch/sam3 @ 96914d2425f90a64f45ca977c2b5165418099543), rewritten so the graph
-# traces cleanly under `torch.onnx.export`. That derivation puts this file under Meta's SAM
-# License, which is not OSI-approved and is not Apache-2.0:
-#   https://raw.githubusercontent.com/facebookresearch/sam3/96914d2425f90a64f45ca977c2b5165418099543/LICENSE
-# Keep adapted upstream code confined to this file so the rest of the tree stays Apache-2.0.
+# SPDX-License-Identifier: Apache-2.0
 """Export batch-one SAM3 vision, text, text decoder and single-box decoder to ONNX.
 
 Targets facebookresearch/sam3 revision 96914d2425f90a64f45ca977c2b5165418099543.
-Uses upstream forward_grounding, including geometry encoding and presence scores.
-The two decoder graphs preserve the distinct empty-prompt and one-box branches;
-no dynamic batching or unsupported FP16 conversion is advertised.
+Calls the separately installed upstream SAM3 package (`forward_image`, text encoder, and
+`forward_grounding`) with scoped zero-length short-circuit wrappers so TorchScript tracing skips
+empty prompt branches without modifying upstream code. The two decoder graphs preserve the
+distinct empty-prompt and one-box branches; no dynamic batching or unsupported FP16 conversion
+is advertised.
 """
 
 from __future__ import annotations
@@ -25,7 +17,7 @@ import argparse
 import os
 import shutil
 import sys
-from functools import partial
+from functools import partial, wraps
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -173,92 +165,60 @@ def _exportable_addmm(activation, linear, value):
     return F.relu(result) if activation in (F.relu, nn.ReLU) else F.gelu(result)
 
 
-def _exportable_geometry_forward(self, geo_prompt, img_feats, img_sizes, img_pos_embeds=None):
-    from sam3.model.geometry_encoders import concat_padded_sequences
-
-    points = geo_prompt.point_embeddings
-    points_mask = geo_prompt.point_mask
-    points_labels = geo_prompt.point_labels
-    boxes = geo_prompt.box_embeddings
-    boxes_mask = geo_prompt.box_mask
-    boxes_labels = geo_prompt.box_labels
-    seq_first_img_feats = img_feats[-1]
-    seq_first_img_pos_embeds = (
-        img_pos_embeds[-1]
-        if img_pos_embeds is not None
-        else torch.zeros_like(seq_first_img_feats)
+def _empty_prompt_encoding(
+    items: torch.Tensor | None, img_feats: torch.Tensor | list[torch.Tensor] | tuple[torch.Tensor, ...], d_model: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    is_seq = isinstance(img_feats, (list, tuple))
+    ref = img_feats[-1] if is_seq else img_feats
+    bs = items.shape[1] if items is not None else (ref.shape[1] if is_seq else ref.shape[0])
+    return (
+        torch.zeros(0, bs, d_model, device=ref.device, dtype=ref.dtype),
+        torch.zeros(bs, 0, device=ref.device, dtype=torch.bool),
     )
 
-    if self.points_pool_project or self.boxes_pool_project:
-        assert len(img_feats) == len(img_sizes)
-        cur_img_feat = img_feats[-1]
-        cur_img_feat = self.img_pre_norm(cur_img_feat)
-        H, W = img_sizes[-1]
-        assert cur_img_feat.shape[0] == H * W
-        N, C = cur_img_feat.shape[-2:]
-        cur_img_feat = cur_img_feat.permute(1, 2, 0).view(N, C, H, W)
-        img_feats = cur_img_feat
 
-    has_boxes = boxes is not None and boxes.shape[0] > 0
-    bs = boxes.shape[1] if boxes is not None else (points.shape[1] if points is not None else 1)
-    if not has_boxes:
-        boxes_embeds = torch.zeros(0, bs, self.d_model, device=img_feats.device)
-        boxes_mask = torch.zeros(bs, 0, device=img_feats.device, dtype=torch.bool)
-    elif not self.encode_boxes_as_points:
-        boxes_embeds, boxes_mask = self._encode_boxes(
-            boxes=boxes,
-            boxes_mask=boxes_mask,
-            boxes_labels=boxes_labels,
-            img_feats=img_feats,
-        )
-    else:
-        # Upstream can route boxes through the point encoder. The default SAM3 image model leaves
-        # `encode_boxes_as_points=False`, so the True branch is untested here and rejected explicitly.
-        raise NotImplementedError(
-            "encode_boxes_as_points=True is not supported by this exporter. Extend "
-            "`_exportable_geometry_forward` and validate its exported ONNX against upstream SAM3 "
-            "if exporting a model configured with encode_boxes_as_points=True."
-        )
+def _skip_empty_points(orig):
+    """Bypass upstream point encoding when the traced prompt has zero points."""
 
-    has_points = points is not None and points.shape[0] > 0
-    if not has_points:
-        final_embeds, final_mask = boxes_embeds, boxes_mask
-    else:
-        final_embeds, final_mask = self._encode_points(
-            points=points,
-            points_mask=points_mask,
-            points_labels=points_labels,
-            img_feats=img_feats,
-        )
-        if has_boxes:
-            final_embeds, final_mask = concat_padded_sequences(
-                final_embeds, final_mask, boxes_embeds, boxes_mask
-            )
+    @wraps(orig)
+    def wrapped(self, points, points_mask, points_labels, img_feats):
+        if points is None or points.shape[0] == 0:
+            return _empty_prompt_encoding(points, img_feats, self.d_model)
+        return orig(self, points, points_mask, points_labels, img_feats)
 
-    bs = final_embeds.shape[1]
-    if self.cls_embed is not None:
-        cls = self.cls_embed.weight.view(1, 1, self.d_model).repeat(1, bs, 1)
-        cls_mask = torch.zeros(bs, 1, dtype=final_mask.dtype, device=final_mask.device)
-        if final_embeds.shape[0] == 0:
-            final_embeds, final_mask = cls, cls_mask
-        else:
-            final_embeds, final_mask = concat_padded_sequences(
-                final_embeds, final_mask, cls, cls_mask
-            )
+    return wrapped
 
-    if self.final_proj is not None:
-        final_embeds = self.norm(self.final_proj(final_embeds))
 
-    if self.encode is not None:
-        for lay in self.encode:
-            final_embeds = lay(
-                tgt=final_embeds,
-                memory=seq_first_img_feats,
-                tgt_key_padding_mask=final_mask,
-                pos=seq_first_img_pos_embeds,
-            )
-        final_embeds = self.encode_norm(final_embeds)
-    return final_embeds, final_mask
+def _skip_empty_boxes(orig):
+    """Bypass upstream box encoding when the traced prompt has zero boxes."""
+
+    @wraps(orig)
+    def wrapped(self, boxes, boxes_mask, boxes_labels, img_feats):
+        if boxes is None or boxes.shape[0] == 0:
+            return _empty_prompt_encoding(boxes, img_feats, self.d_model)
+        return orig(self, boxes, boxes_mask, boxes_labels, img_feats)
+
+    return wrapped
+
+
+def _skip_empty_concat(orig):
+    """Avoid zero-length scatter during TorchScript tracing when either sequence is empty."""
+
+    @wraps(orig)
+    def wrapped(seq1, mask1, seq2, mask2, return_index: bool = False):
+        if seq1.shape[0] == 0:
+            if return_index:
+                idx = torch.arange(seq2.shape[0], device=seq2.device)[:, None].expand(-1, seq2.shape[1])
+                return seq2, mask2, idx
+            return seq2, mask2
+        if seq2.shape[0] == 0:
+            if return_index:
+                idx = torch.zeros(0, seq1.shape[1], device=seq1.device, dtype=torch.long)
+                return seq1, mask1, idx
+            return seq1, mask1
+        return orig(seq1, mask1, seq2, mask2, return_index=return_index)
+
+    return wrapped
 
 
 def export_sam3_models(
@@ -275,10 +235,17 @@ def export_sam3_models(
     import sam3.model_builder as builder
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    # Scope export-only adaptations; do not mutate the caller's SAM3 implementation permanently.
-    with patch.object(builder, "_create_vit_backbone", partial(builder._create_vit_backbone, use_rope_real=True)), \
-         patch.object(vitdet, "addmm_act", _exportable_addmm), \
-         patch.object(geo_enc.SequenceGeometryEncoder, "forward", _exportable_geometry_forward):
+    orig_encode_points = geo_enc.SequenceGeometryEncoder._encode_points
+    orig_encode_boxes = geo_enc.SequenceGeometryEncoder._encode_boxes
+    orig_concat = geo_enc.concat_padded_sequences
+    # Scope export-only tracing wrappers; do not mutate the caller's SAM3 implementation permanently.
+    with (
+        patch.object(builder, "_create_vit_backbone", partial(builder._create_vit_backbone, use_rope_real=True)),
+        patch.object(vitdet, "addmm_act", _exportable_addmm),
+        patch.object(geo_enc.SequenceGeometryEncoder, "_encode_points", _skip_empty_points(orig_encode_points)),
+        patch.object(geo_enc.SequenceGeometryEncoder, "_encode_boxes", _skip_empty_boxes(orig_encode_boxes)),
+        patch.object(geo_enc, "concat_padded_sequences", _skip_empty_concat(orig_concat)),
+    ):
         model = builder.build_sam3_image_model(
             checkpoint_path=str(checkpoint_path), load_from_HF=False, device=device, eval_mode=True
         ).float().eval()
