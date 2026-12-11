@@ -329,6 +329,36 @@ NVIDIA apt repo already have it on the system library path.)
 Both SAM3 and FoundationStereo follow `--device` (`cuda` or `cuda:N`); FoundationPose follows
 `--fp-device-id`. Use `--device cuda:0 --fp-device-id 0` for the single-GPU pipeline.
 
+### 2.6 Export CAD-guided segmentation (ungated Apache-2.0 alternative)
+
+As an ungated alternative to SAM3, the `cad_sam21_tiny` backend combines Meta SAM 2.1 Hiera-Tiny
+automatic mask generation with Meta DINOv2 ViT-S/14 CAD-template matching (both Apache-2.0). No
+gated Hugging Face access or `sam3` checkout is required.
+
+Install the pinned `sam2` package and a DINOv2 loader (`transformers` or `timm`) in your export
+environment, then run the CPU-safe opset-17 exporter:
+
+```bash
+uv pip install "git+https://github.com/facebookresearch/sam2.git@2b90b9f5ceec907a1c18123530e92e794ad901a4"
+python tools/export_cad_seg_to_onnx.py --config <profile> --verify-ort
+```
+
+`tools/export_cad_seg_to_onnx.py` downloads `sam2.1_hiera_tiny.pt` (verifying its SHA-256
+`7402e0d864fa82708a20fbd15bc84245c2f26dff0eb43a4b5b93452deb34be69` on download and cache reuse;
+pass `--sam21-checkpoint <path>` to supply a local file), loads `facebook/dinov2-small` at the
+pinned Hugging Face revision `ed25f3a31f01632728cabb09d1542f84ab7b0056` (overridable via
+`--dinov2-hf-revision`, or `--dinov2-source timm` / opt-in pinned `torchhub`), and atomically
+writes three ONNX graphs into `models_dir`:
+
+- `sam21_tiny_image_encoder.onnx`
+- `sam21_tiny_mask_decoder.onnx`
+- `dinov2_vits14.onnx`
+
+TensorRT plans compile automatically into `<models_dir>/engine_cache/` on first use
+(`--trt-precision {fp16,bf16,fp32}`, default `fp16`). Per-object rendered CAD templates are cached
+under `<models_dir>/template_cache/` (override with `--cad-template-cache-dir`, or disable with
+`--no-cad-template-cache`).
+
 ---
 
 ## 3. Verify the install
@@ -471,18 +501,22 @@ overrides:
 The shipped default is `../../models`, relative to `config/defaults.yaml`. An overridden
 relative path resolves against the profile that defines it, even when that profile is outside
 this repository. `PERCEPTION_PIPELINE_MODELS_DIR` overrides the YAML value. `--sam3-models-dir` overrides the
-directory for SAM3; the stereo prebuild tool accepts `--models-dir`. There is no general
+directory for SAM3, `--cad-models-dir` overrides the directory for `cad_sam21_tiny`, and the stereo prebuild tool accepts `--models-dir`. There is no general
 `--models-dir` flag on `run_pipeline.py`: use YAML or `PERCEPTION_PIPELINE_MODELS_DIR` for the shared root.
 
 ```text
 <models_dir>/
   deployable_foundation_stereo_s_dynamic_v2.0.onnx
-  sam3_vision_encoder.onnx
+  sam3_vision_encoder.onnx            # SAM3 backend
   sam3_text_encoder.onnx
   sam3_mask_decoder.onnx
   sam3_box_decoder.onnx
   bpe_simple_vocab_16e6.txt.gz
+  sam21_tiny_image_encoder.onnx       # cad_sam21_tiny backend (ungated)
+  sam21_tiny_mask_decoder.onnx
+  dinov2_vits14.onnx
   ... ONNX external weight files, at the relative locations recorded in each graph
+  template_cache/                     # cached CAD template banks for cad_sam21_tiny
   engine_cache/
     <model-stem>.plan                 optional user-supplied plan
     <model-stem>__<fingerprint>.plan   automatically compiled plan
@@ -743,6 +777,7 @@ cuDNN from the wheels above, and a foreign copy on the path is what makes it die
 |---|---|
 | Precompute GT cache | `python script/build_gt_cache.py --dataset <name>` (or `--config <name> --all`) |
 | Single dataset, end to end | `python script/run_pipeline.py --dataset <name> --overwrite-results` |
+| Ungated CAD-guided segmentation | `... --segmentation-backend cad_sam21_tiny` |
 | Override the configured stereo model | `... --foundation-stereo-model <path>.engine --depth-backend commercial` |
 | Without reranking | `... --proposal-selection-policy all` |
 | Without CAD refinement | `... --sam3-refinement-policy none` |
@@ -778,6 +813,22 @@ against.
 `--depth-backend` selects nothing; the model path decides. It *asserts*, so a run that believes
 it is under the commercial licence and is not fails at launch rather than in the metrics.
 
+**Segmentation backend selection (`--segmentation-backend {auto,sam3,cad_sam21_tiny}`).** The
+default `auto` uses `sam3` when SAM3 models and vocabulary are staged, and falls back to
+`cad_sam21_tiny` when only the ungated SAM 2.1 + DINOv2 models are present. Key CAD-guided flags
+on `script/infer.py` and `script/run_pipeline.py`:
+
+| Flag | Default | Role |
+|---|---|---|
+| `--cad-models-dir` | `models_dir` | Directory containing exported `sam21_tiny_*` and `dinov2_vits14` ONNX/plan files |
+| `--cad-grid-size` | `24` | AMG point-prompt grid resolution (`N × N`) |
+| `--cad-top-k` | `16` | Maximum CAD-matched proposals retained per target |
+| `--cad-pred-iou-thresh` | `0.6` | Minimum SAM 2.1 predicted IoU for AMG masks |
+| `--cad-stability-thresh` | `0.65` | Minimum mask stability score for AMG masks |
+| `--cad-min-depth-m` / `--cad-max-depth-m` | unset | Optional depth bounds for filtering valid AMG grid points (decoupled from stereo working volume) |
+| `--cad-template-cache-dir` / `--no-cad-template-cache` | `<models_dir>/template_cache` | Override or disable on-disk CAD template caching |
+| `--trt-precision` | `fp16` | TensorRT precision for `cad_sam21_tiny` engines (`fp16`, `bf16`, `fp32`) |
+
 The first run of a scene generates depth — a few seconds per scene, in this process. Precompute
 the GT cache before a multi-dataset run, or every target re-rasterizes it at ~12–14 s.
 
@@ -811,6 +862,8 @@ not make its published checkpoints Apache-2.0.
 |---|---|---|
 | FoundationPose Inference Library | Apache-2.0, public on [GitHub](https://github.com/nvidia-isaac/foundation-pose-inference-library) | separate Hugging Face artifact — the [model page](https://huggingface.co/nvidia/foundationpose)'s terms, **not** Apache-2.0 |
 | SAM3 | `LicenseRef-Meta-SAM` (Meta's custom SAM License, not OSI-approved) | same license, and the checkpoint is **gated** — request access at <https://huggingface.co/facebook/sam3> |
+| Meta SAM 2.1 (`facebookresearch/sam2`) | Apache-2.0, public on [GitHub](https://github.com/facebookresearch/sam2) | Apache-2.0, ungated `sam2.1_hiera_tiny.pt` |
+| Meta DINOv2 (`facebookresearch/dinov2`) | Apache-2.0, public on [GitHub](https://github.com/facebookresearch/dinov2) | Apache-2.0, ungated `facebook/dinov2-small` on [Hugging Face](https://huggingface.co/facebook/dinov2-small) |
 | FoundationStereo (TAO `deployable_*`) | executed as a TensorRT engine; no source is imported | separate Hugging Face artifact — the [model page](https://huggingface.co/nvidia/c-foundationstereo-s)'s terms |
 
 Three things to know before shipping anything built on this:

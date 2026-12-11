@@ -18,11 +18,20 @@ Exports ungated, Apache-2.0 checkpoints into the exact ONNX tensor contracts con
 - ``dinov2_vits14.onnx``:
     ``crops: float32[B, 3, 224, 224]`` ->
     L2-normalized ``cls_token: float32[B, 384]``, ``patch_tokens: float32[B, 256, 384]``.
+
+Pinned upstream revisions:
+- ``facebookresearch/sam2`` commit ``SAM2_PINNED_COMMIT`` (``2b90b9f5ceec907a1c18123530e92e794ad901a4``):
+  install with ``pip install git+https://github.com/facebookresearch/sam2.git@2b90b9f5ceec907a1c18123530e92e794ad901a4``.
+- ``facebook/dinov2-small`` HuggingFace revision ``DEFAULT_DINOV2_HF_REVISION``
+  (``ed25f3a31f01632728cabb09d1542f84ab7b0056``; overridable via ``--dinov2-hf-revision``).
+- ``facebookresearch/dinov2`` TorchHub commit ``DINOV2_TORCHHUB_COMMIT``
+  (``7764ea0f912e53c92e82eb78a2a1631e92725fc8``; opt-in only via ``--dinov2-source torchhub``).
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import sys
 import tempfile
@@ -62,12 +71,18 @@ DINOV2_SOURCE_CHOICES: tuple[str, ...] = ("auto", "hf", "timm", "torchhub")
 SAM21_TINY_CHECKPOINT_URL: str = (
     "https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_tiny.pt"
 )
+SAM21_TINY_CHECKPOINT_SHA256: str = (
+    "7402e0d864fa82708a20fbd15bc84245c2f26dff0eb43a4b5b93452deb34be69"
+)
 SAM21_TINY_CHECKPOINT_NAME: str = "sam2.1_hiera_tiny.pt"
 SAM21_TINY_CONFIG_NAME: str = "configs/sam2.1/sam2.1_hiera_t.yaml"
+SAM2_PINNED_COMMIT: str = "2b90b9f5ceec907a1c18123530e92e794ad901a4"
 
 DINOV2_HF_MODEL_ID: str = "facebook/dinov2-small"
+DEFAULT_DINOV2_HF_REVISION: str = "ed25f3a31f01632728cabb09d1542f84ab7b0056"
 DINOV2_TIMM_MODEL_NAME: str = "vit_small_patch14_dinov2.lvd142m"
 DINOV2_TORCHHUB_REPO: str = "facebookresearch/dinov2"
+DINOV2_TORCHHUB_COMMIT: str = "7764ea0f912e53c92e82eb78a2a1631e92725fc8"
 DINOV2_TORCHHUB_MODEL: str = "dinov2_vits14"
 
 SAM21_ENCODER_INPUTS: tuple[str, ...] = ("image",)
@@ -151,18 +166,51 @@ def resolve_segmenters(segmenter: str) -> tuple[str, ...]:
     raise ValueError(f"Unsupported segmenter {segmenter!r}; expected one of {SEGMENTER_CHOICES}")
 
 
+def compute_sha256(path: Path, *, chunk_size: int = DOWNLOAD_CHUNK_BYTES) -> str:
+    """Compute the lowercase hexadecimal SHA-256 digest of ``path``."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_file_sha256(path: Path, expected_sha256: str) -> str:
+    """Verify that ``path`` matches ``expected_sha256`` and return its digest.
+
+    Raises:
+        ValueError: If the computed SHA-256 digest does not match ``expected_sha256``.
+    """
+    actual = compute_sha256(path)
+    expected = expected_sha256.lower()
+    if actual != expected:
+        raise ValueError(
+            f"SHA-256 checksum mismatch for {path}: expected {expected}, got {actual}. "
+            "Delete the corrupted file and re-download, or pass --skip-checksum to bypass."
+        )
+    return actual
+
+
 def download_file(
     url: str,
     destination: Path,
     *,
+    expected_sha256: str | None = None,
     chunk_size: int = DOWNLOAD_CHUNK_BYTES,
     timeout: float = 60.0,
 ) -> Path:
     """Download an HTTPS file atomically, reusing an existing non-empty file.
 
+    When ``expected_sha256`` is provided, both cached and newly downloaded files are
+    verified before returning (a failing download is removed without touching ``destination``).
+
     Args:
         url: HTTPS URL to download.
         destination: Target local file path.
+        expected_sha256: Optional expected SHA-256 hex digest to enforce.
         chunk_size: Streaming read chunk size in bytes.
         timeout: Socket timeout in seconds for the HTTP request.
 
@@ -170,23 +218,36 @@ def download_file(
         Resolved path to the downloaded file.
 
     Raises:
-        ValueError: If ``url`` does not use the ``https://`` scheme.
+        ValueError: If ``url`` does not use the ``https://`` scheme or fails SHA-256 verification.
     """
     if not url.startswith("https://"):
         raise ValueError(f"Refusing non-HTTPS checkpoint URL: {url!r}")
     target = Path(destination).expanduser().resolve()
     if target.is_file() and target.stat().st_size > 0:
+        if expected_sha256 is not None:
+            verify_file_sha256(target, expected_sha256)
         return target
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: str | None = None
     try:
         fd, tmp_path = tempfile.mkstemp(dir=target.parent, suffix=".download.tmp")
+        digest = hashlib.sha256()
         with os.fdopen(fd, "wb") as out_handle, urllib.request.urlopen(url, timeout=timeout) as response:
             while True:
                 chunk = response.read(chunk_size)
                 if not chunk:
                     break
                 out_handle.write(chunk)
+                if expected_sha256 is not None:
+                    digest.update(chunk)
+        if expected_sha256 is not None:
+            actual = digest.hexdigest()
+            expected = expected_sha256.lower()
+            if actual != expected:
+                raise ValueError(
+                    f"SHA-256 checksum mismatch for downloaded {url} -> {target}: "
+                    f"expected {expected}, got {actual}."
+                )
         os.replace(tmp_path, target)
         tmp_path = None
     finally:
@@ -195,22 +256,39 @@ def download_file(
     return target
 
 
-def ensure_sam21_tiny_checkpoint(checkpoint_dir: Path, override: Path | None = None) -> Path:
-    """Return a local path to ``sam2.1_hiera_tiny.pt``, downloading it if absent.
+def ensure_sam21_tiny_checkpoint(
+    checkpoint_dir: Path,
+    override: Path | None = None,
+    *,
+    verify_checksum: bool = True,
+) -> Path:
+    """Return a local path to ``sam2.1_hiera_tiny.pt``, downloading and verifying it if absent.
 
     Args:
         checkpoint_dir: Directory used to cache downloaded checkpoints.
         override: Optional user-supplied checkpoint path to use directly.
+        verify_checksum: Verify ``SAM21_TINY_CHECKPOINT_SHA256`` before loading (default ``True``).
 
     Returns:
         Resolved path to the SAM 2.1 Hiera-Tiny checkpoint.
+
+    Raises:
+        FileNotFoundError: If ``override`` does not exist.
+        ValueError: If ``verify_checksum`` is enabled and the SHA-256 digest does not match.
     """
+    expected_sha = SAM21_TINY_CHECKPOINT_SHA256 if verify_checksum else None
     if override is not None:
         resolved = override.expanduser().resolve()
         if not resolved.is_file():
             raise FileNotFoundError(f"SAM 2.1 checkpoint not found: {resolved}")
+        if expected_sha is not None:
+            verify_file_sha256(resolved, expected_sha)
         return resolved
-    return download_file(SAM21_TINY_CHECKPOINT_URL, checkpoint_dir / SAM21_TINY_CHECKPOINT_NAME)
+    return download_file(
+        SAM21_TINY_CHECKPOINT_URL,
+        checkpoint_dir / SAM21_TINY_CHECKPOINT_NAME,
+        expected_sha256=expected_sha,
+    )
 
 
 def verify_onnx_outputs(
@@ -290,6 +368,28 @@ def _require_torch() -> Any:
     return torch
 
 
+def _validate_sam21_model_hooks(model: Any) -> None:
+    """Validate that a loaded SAM 2.1 model exposes the internal hooks required for export."""
+    missing: list[str] = []
+    if not callable(getattr(model, "forward_image", None)):
+        missing.append("forward_image")
+    if not callable(getattr(model, "_prepare_backbone_features", None)):
+        missing.append("_prepare_backbone_features")
+    prompt_encoder = getattr(model, "sam_prompt_encoder", None)
+    if prompt_encoder is None or not callable(getattr(prompt_encoder, "get_dense_pe", None)):
+        missing.append("sam_prompt_encoder.get_dense_pe")
+    if not callable(getattr(model, "sam_mask_decoder", None)):
+        missing.append("sam_mask_decoder")
+    if getattr(model, "directly_add_no_mem_embed", False) and getattr(model, "no_mem_embed", None) is None:
+        missing.append("no_mem_embed")
+    if missing:
+        raise RuntimeError(
+            f"Incompatible `sam2` package: loaded SAM 2.1 model is missing expected internal hooks "
+            f"{missing}. Install the verified revision with: "
+            f"`pip install git+https://github.com/facebookresearch/sam2.git@{SAM2_PINNED_COMMIT}`."
+        )
+
+
 def build_sam21_wrappers(model: Any) -> tuple[Any, Any]:
     """Build exportable PyTorch image-encoder and batched mask-decoder wrappers for SAM 2.1.
 
@@ -299,6 +399,7 @@ def build_sam21_wrappers(model: Any) -> tuple[Any, Any]:
     Returns:
         Tuple ``(encoder_wrapper, decoder_wrapper)`` of ``torch.nn.Module`` instances.
     """
+    _validate_sam21_model_hooks(model)
     torch = _require_torch()
     nn = torch.nn
 
@@ -413,26 +514,38 @@ def load_sam21_tiny_model(checkpoint_path: Path, device: str) -> Any:
         from sam2.build_sam import build_sam2
     except ImportError as exc:
         raise SystemExit(
-            "SAM 2.1 export requires the Apache-2.0 `sam2` package "
-            "(e.g. `pip install git+https://github.com/facebookresearch/sam2.git`)."
+            "SAM 2.1 export requires the Apache-2.0 `sam2` package at pinned commit "
+            f"{SAM2_PINNED_COMMIT} "
+            f"(e.g. `pip install git+https://github.com/facebookresearch/sam2.git@{SAM2_PINNED_COMMIT}`)."
         ) from exc
 
     model = build_sam2(SAM21_TINY_CONFIG_NAME, str(checkpoint_path), device=device)
+    _validate_sam21_model_hooks(model)
     return model.float().eval()
 
 
-def load_dinov2_vits14_model(source: str, device: str) -> tuple[Any, str]:
-    """Load ungated Apache-2.0 DINOv2 ViT-S/14 via HuggingFace, ``timm``, or ``torch.hub``.
+def load_dinov2_vits14_model(
+    source: str,
+    device: str,
+    *,
+    hf_revision: str = DEFAULT_DINOV2_HF_REVISION,
+) -> tuple[Any, str]:
+    """Load ungated Apache-2.0 DINOv2 ViT-S/14 via HuggingFace, ``timm``, or opt-in ``torch.hub``.
+
+    ``source="auto"`` tries ``hf`` then ``timm`` only (never silently falling back to ``torch.hub``).
+    When ``source="torchhub"`` is requested explicitly, the repository is pinned to
+    ``DINOV2_TORCHHUB_COMMIT`` and loaded with ``trust_repo=True``.
 
     Args:
         source: One of ``"auto"``, ``"hf"``, ``"timm"``, or ``"torchhub"``.
         device: Target PyTorch device string (e.g. ``"cpu"`` or ``"cuda"``).
+        hf_revision: Verified HuggingFace commit SHA for ``facebook/dinov2-small``.
 
     Returns:
         Tuple ``(model, resolved_source)``.
     """
     torch = _require_torch()
-    order = ("hf", "timm", "torchhub") if source == "auto" else (source,)
+    order = ("hf", "timm") if source == "auto" else (source,)
     errors: list[str] = []
 
     for candidate in order:
@@ -442,7 +555,7 @@ def load_dinov2_vits14_model(source: str, device: str) -> tuple[Any, str]:
             except ImportError as exc:
                 errors.append(f"hf: {exc}")
                 continue
-            model = AutoModel.from_pretrained(DINOV2_HF_MODEL_ID)
+            model = AutoModel.from_pretrained(DINOV2_HF_MODEL_ID, revision=hf_revision)
             return model.to(device=device).float().eval(), "hf"
         if candidate == "timm":
             try:
@@ -457,12 +570,21 @@ def load_dinov2_vits14_model(source: str, device: str) -> tuple[Any, str]:
             )
             return model.to(device=device).float().eval(), "timm"
         if candidate == "torchhub":
-            model = torch.hub.load(DINOV2_TORCHHUB_REPO, DINOV2_TORCHHUB_MODEL, pretrained=True)
+            pinned_repo = f"{DINOV2_TORCHHUB_REPO}:{DINOV2_TORCHHUB_COMMIT}"
+            model = torch.hub.load(
+                pinned_repo,
+                DINOV2_TORCHHUB_MODEL,
+                pretrained=True,
+                trust_repo=True,
+            )
             return model.to(device=device).float().eval(), "torchhub"
         raise ValueError(f"Unsupported DINOv2 source {candidate!r}")
 
     joined = "; ".join(errors) or "no loader matched"
-    raise SystemExit(f"Could not load DINOv2 ViT-S/14 (source={source!r}): {joined}")
+    raise SystemExit(
+        f"Could not load DINOv2 ViT-S/14 (source={source!r}): {joined}. "
+        "Install `transformers` or `timm`, or pass `--dinov2-source torchhub` explicitly."
+    )
 
 
 def export_onnx_graph(
@@ -508,17 +630,31 @@ def export_onnx_graph(
             )
         if not (skip_existing and path.is_file() and path.stat().st_size > 0):
             print(f"[export] Writing {path} (opset {DEFAULT_OPSET_VERSION})")
-            torch.onnx.export(
-                wrapper,
-                inputs,
-                str(path),
-                input_names=list(contract.input_names),
-                output_names=list(contract.output_names),
-                dynamic_axes=contract.dynamic_axes,
-                opset_version=DEFAULT_OPSET_VERSION,
-                dynamo=False,
-                do_constant_folding=True,
-            )
+            tmp_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    dir=path.parent,
+                    prefix=f".{path.stem}_",
+                    suffix=".onnx.tmp",
+                    delete=False,
+                ) as tmp_handle:
+                    tmp_path = Path(tmp_handle.name)
+                torch.onnx.export(
+                    wrapper,
+                    inputs,
+                    str(tmp_path),
+                    input_names=list(contract.input_names),
+                    output_names=list(contract.output_names),
+                    dynamic_axes=contract.dynamic_axes,
+                    opset_version=DEFAULT_OPSET_VERSION,
+                    dynamo=False,
+                    do_constant_folding=True,
+                )
+                os.replace(tmp_path, path)
+                tmp_path = None
+            finally:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
         else:
             print(f"[export] Skipping existing {path}")
 
@@ -580,6 +716,7 @@ def export_sam21_tiny(
     checkpoint_dir: Path,
     *,
     checkpoint_override: Path | None = None,
+    verify_checksum: bool = True,
     device: str = "cpu",
     skip_existing: bool = False,
     verify_ort: bool = False,
@@ -603,7 +740,11 @@ def export_sam21_tiny(
         print(f"[export] Skipping existing {enc_path} and {dec_path}")
         return enc_path, dec_path
 
-    ckpt_path = ensure_sam21_tiny_checkpoint(checkpoint_dir, override=checkpoint_override)
+    ckpt_path = ensure_sam21_tiny_checkpoint(
+        checkpoint_dir,
+        override=checkpoint_override,
+        verify_checksum=verify_checksum,
+    )
     model = load_sam21_tiny_model(ckpt_path, device=device)
     enc_wrapper, dec_wrapper = build_sam21_wrappers(model)
 
@@ -640,6 +781,7 @@ def export_dinov2_vits14(
     output_dir: Path,
     *,
     source: str = "auto",
+    hf_revision: str = DEFAULT_DINOV2_HF_REVISION,
     device: str = "cpu",
     skip_existing: bool = False,
     verify_ort: bool = False,
@@ -654,7 +796,11 @@ def export_dinov2_vits14(
         print(f"[export] Skipping existing {out_path}")
         return out_path
 
-    model, resolved_source = load_dinov2_vits14_model(source=source, device=device)
+    model, resolved_source = load_dinov2_vits14_model(
+        source=source,
+        device=device,
+        hf_revision=hf_revision,
+    )
     wrapper = build_dinov2_wrapper(model, source=resolved_source)
 
     # Trace with B=2 so dynamic batching is preserved, and verify B=1 and B=4 under ORT.
@@ -689,7 +835,9 @@ def export_cad_seg_models(
     verify_ort: bool = False,
     verify_atol: float = DEFAULT_VERIFY_ATOL,
     dinov2_source: str = "auto",
+    dinov2_hf_revision: str = DEFAULT_DINOV2_HF_REVISION,
     sam21_checkpoint: Path | None = None,
+    verify_checksum: bool = True,
 ) -> list[Path]:
     """Export SAM 2.1 Tiny segmenter and DINOv2 ViT-S/14 descriptor ONNX graphs.
 
@@ -703,7 +851,9 @@ def export_cad_seg_models(
         verify_ort: Verify exported ONNX graphs numerically against PyTorch via ONNX Runtime.
         verify_atol: Absolute numerical tolerance for ``verify_ort``.
         dinov2_source: DINOv2 loader backend (``"auto"``, ``"hf"``, ``"timm"``, ``"torchhub"``).
+        dinov2_hf_revision: Verified HuggingFace commit SHA for ``facebook/dinov2-small``.
         sam21_checkpoint: Optional local SAM 2.1 checkpoint override.
+        verify_checksum: Verify ``SAM21_TINY_CHECKPOINT_SHA256`` before loading (default ``True``).
 
     Returns:
         List of exported ONNX file paths.
@@ -724,6 +874,7 @@ def export_cad_seg_models(
                     resolved_out,
                     resolved_ckpt_dir,
                     checkpoint_override=sam21_checkpoint,
+                    verify_checksum=verify_checksum,
                     device=device,
                     skip_existing=skip_existing,
                     verify_ort=verify_ort,
@@ -735,6 +886,7 @@ def export_cad_seg_models(
         export_dinov2_vits14(
             resolved_out,
             source=dinov2_source,
+            hf_revision=dinov2_hf_revision,
             device=device,
             skip_existing=skip_existing,
             verify_ort=verify_ort,
@@ -798,13 +950,26 @@ def build_arg_parser(argv: Sequence[str] | None = None) -> argparse.ArgumentPars
         "--dinov2-source",
         choices=DINOV2_SOURCE_CHOICES,
         default="auto",
-        help="Loader source for DINOv2 ViT-S/14 (default: auto: hf -> timm -> torchhub).",
+        help="Loader source for DINOv2 ViT-S/14 (default: auto: hf -> timm; torchhub is opt-in only).",
+    )
+    parser.add_argument(
+        "--dinov2-hf-revision",
+        default=DEFAULT_DINOV2_HF_REVISION,
+        help=(
+            "Pinned HuggingFace revision SHA for facebook/dinov2-small "
+            f"(default: {DEFAULT_DINOV2_HF_REVISION})."
+        ),
     )
     parser.add_argument(
         "--sam21-checkpoint",
         type=Path,
         default=None,
         help="Optional local path to sam2.1_hiera_tiny.pt to bypass downloading.",
+    )
+    parser.add_argument(
+        "--skip-checksum",
+        action="store_true",
+        help="Skip SHA-256 verification of sam2.1_hiera_tiny.pt (not recommended; verified by default).",
     )
     return parser
 
@@ -822,7 +987,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         verify_ort=args.verify_ort,
         verify_atol=args.verify_atol,
         dinov2_source=args.dinov2_source,
+        dinov2_hf_revision=args.dinov2_hf_revision,
         sam21_checkpoint=args.sam21_checkpoint,
+        verify_checksum=not args.skip_checksum,
     )
     return 0
 

@@ -5,10 +5,14 @@
 
 from __future__ import annotations
 
+import inspect
 import math
+import os
+import stat
 import tempfile
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -16,9 +20,12 @@ import cv2
 import numpy as np
 
 from foundationpose_perception_pipeline.inference.cad_seg import (
+    DEFAULT_TOP_K,
     CadTemplateBank,
     SceneProposals,
     build_or_load_template_bank,
+    compute_cad_sha256,
+    ensure_rgb_uint8,
     generate_scene_proposals,
     icosphere_viewpoints,
     prefilter_by_3d_extent,
@@ -26,6 +33,7 @@ from foundationpose_perception_pipeline.inference.cad_seg import (
     render_cad_templates,
     sample_depth_filtered_grid,
     score_proposals_for_cad,
+    score_single_mask_for_cad,
 )
 
 
@@ -117,6 +125,82 @@ def _make_dense_uv_sphere_mm(radius_mm: float, stacks: int = 90, slices: int = 1
             faces.append((v00, v10, v11))
             faces.append((v00, v11, v01))
     return vertices, np.asarray(faces, dtype=np.int32)
+
+
+def _make_recessed_box_mesh_mm() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build a non-convex box with a recessed pocket whose angled inner walls have pos_frac > 0.95.
+
+    Outer faces are subdivided so >95% of triangles satisfy ``dot(face_center, face_normal) > 0``.
+    The ``+Z`` face opens into a recessed pocket with an undercut right wall colored bright red
+    whose normal in ``view_dir=(0, 0, 1)`` has ``n_cam.z > 0.08`` (dropped by orthographic culling)
+    while remaining front-facing under perspective (``dot(n_cam, face_center_cam) < 0``).
+    """
+    verts: list[tuple[float, float, float]] = []
+    faces: list[tuple[int, int, int]] = []
+    colors: list[tuple[float, float, float]] = []
+
+    blue = (30.0, 60.0, 210.0)
+    red = (240.0, 20.0, 20.0)
+
+    def _add_quad(
+        p0: tuple[float, float, float],
+        p1: tuple[float, float, float],
+        p2: tuple[float, float, float],
+        p3: tuple[float, float, float],
+        color: tuple[float, float, float],
+        subdiv: int = 1,
+    ) -> None:
+        a = np.array(p0, dtype=np.float64)
+        b = np.array(p1, dtype=np.float64)
+        c = np.array(p2, dtype=np.float64)
+        d = np.array(p3, dtype=np.float64)
+        base = len(verts)
+        for iy in range(subdiv + 1):
+            v = iy / subdiv
+            for ix in range(subdiv + 1):
+                u = ix / subdiv
+                pt = (1 - u) * (1 - v) * a + u * (1 - v) * b + u * v * c + (1 - u) * v * d
+                verts.append((float(pt[0]), float(pt[1]), float(pt[2])))
+                colors.append(color)
+        stride = subdiv + 1
+        for iy in range(subdiv):
+            for ix in range(subdiv):
+                i00 = base + iy * stride + ix
+                i10 = i00 + 1
+                i01 = i00 + stride
+                i11 = i01 + 1
+                faces.append((i00, i10, i11))
+                faces.append((i00, i11, i01))
+
+    # Outer 5 faces of [-50, 50]^3 (subdivided into 5x5x2 = 50 triangles each -> 250 outward tris).
+    s = 50.0
+    _add_quad((-s, -s, -s), (-s, s, -s), (s, s, -s), (s, -s, -s), blue, subdiv=5)  # -Z
+    _add_quad((-s, -s, -s), (s, -s, -s), (s, -s, s), (-s, -s, s), blue, subdiv=5)  # -Y
+    _add_quad((s, s, -s), (-s, s, -s), (-s, s, s), (s, s, s), blue, subdiv=5)      # +Y
+    _add_quad((s, -s, -s), (s, s, -s), (s, s, s), (s, -s, s), blue, subdiv=5)      # +X
+    _add_quad((-s, s, -s), (-s, -s, -s), (-s, -s, s), (-s, s, s), blue, subdiv=5)  # -X
+
+    # Front rim on +Z surrounding cavity opening [-42, 42] x [-40, 40].
+    rx, ry = 42.0, 40.0
+    _add_quad((-s, -s, s), (s, -s, s), (s, -ry, s), (-s, -ry, s), blue, subdiv=2)
+    _add_quad((-s, ry, s), (s, ry, s), (s, s, s), (-s, s, s), blue, subdiv=2)
+    _add_quad((-s, -ry, s), (-rx, -ry, s), (-rx, ry, s), (-s, ry, s), blue, subdiv=2)
+    _add_quad((rx, -ry, s), (s, -ry, s), (s, ry, s), (rx, ry, s), blue, subdiv=2)
+
+    # Recessed floor at z = +10 (outward normal +Z).
+    bx, by, bz = 47.0, 40.0, 10.0
+    _add_quad((-rx, -by, bz), (bx, -by, bz), (bx, by, bz), (-rx, by, bz), blue, subdiv=2)
+
+    # Recessed undercut right wall from (x=42, z=50) to (x=47, z=10) colored RED.
+    # Outward normal into cavity: normalize((-40, 0, -5)) -> n_cam.z = +0.124 > 0.08,
+    # while perspective dot(n_cam, c_cam) < 0 from view_dir=(0, 0, 1).
+    _add_quad((rx, -ry, s), (rx, ry, s), (bx, by, bz), (bx, -by, bz), red, subdiv=1)
+
+    return (
+        np.asarray(verts, dtype=np.float32),
+        np.asarray(faces, dtype=np.int32),
+        np.asarray(colors, dtype=np.float32),
+    )
 
 
 def _deterministic_crop_encoder(
@@ -295,6 +379,244 @@ class TemplatesTest(unittest.TestCase):
             self.assertEqual(seen_batches, [64, 6])
             self.assertEqual(bank4.cad_sha256, bank1.cad_sha256)
 
+    def test_ensure_rgb_uint8_validates_and_converts(self) -> None:
+        u8 = np.array([[[10, 20, 30], [200, 100, 50]]], dtype=np.uint8)
+        out_u8 = ensure_rgb_uint8(u8)
+        self.assertIs(out_u8, u8)
+
+        f01 = np.array([[[-0.1, 0.0, 0.5], [1.0, 0.25, 0.75]]], dtype=np.float32)
+        out_f01 = ensure_rgb_uint8(f01)
+        self.assertEqual(out_f01.dtype, np.uint8)
+        np.testing.assert_array_equal(out_f01, np.array([[[0, 0, 128], [255, 64, 191]]], dtype=np.uint8))
+
+        f255 = np.array([[[0.0, 127.6, 260.0], [-5.0, 42.2, 255.0]]], dtype=np.float64)
+        out_f255 = ensure_rgb_uint8(f255)
+        self.assertEqual(out_f255.dtype, np.uint8)
+        np.testing.assert_array_equal(out_f255, np.array([[[0, 128, 255], [0, 42, 255]]], dtype=np.uint8))
+
+        for bad in (
+            np.zeros((8, 8), dtype=np.uint8),
+            np.zeros((8, 8, 4), dtype=np.uint8),
+            np.zeros((1, 8, 8, 3), dtype=np.uint8),
+            np.zeros((8, 8, 3), dtype=np.int32),
+            np.zeros((8, 8, 3), dtype=np.uint16),
+            np.zeros((8, 8, 3), dtype=bool),
+        ):
+            with self.assertRaises(ValueError):
+                ensure_rgb_uint8(bad)
+
+    def test_render_non_convex_recessed_mesh_keeps_inward_wall(self) -> None:
+        verts, faces, colors = _make_recessed_box_mesh_mm()
+        # Confirm the test mesh genuinely satisfies pos_frac > 0.95 (so back-face culling is active).
+        v0, v1, v2 = verts[faces[:, 0]], verts[faces[:, 1]], verts[faces[:, 2]]
+        normals = np.cross(v1 - v0, v2 - v0)
+        normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+        centers = (v0 + v1 + v2) / 3.0
+        pos_frac = float(np.mean(np.einsum("ij,ij->i", centers, normals) > 0.0))
+        self.assertGreater(pos_frac, 0.95)
+
+        rgb, masks, _, _ = render_cad_templates(
+            verts, faces, vertex_colors=colors, num_views=1, image_size=224
+        )
+        # Red recessed undercut wall must be visible under perspective culling (not dropped).
+        fg = rgb[0][masks[0]]
+        red_pixels = np.count_nonzero((fg[:, 0] > 80) & (fg[:, 0] > fg[:, 2] * 2))
+        self.assertGreater(red_pixels, 50)
+
+    def test_compute_cad_sha256_and_cache_invalidation_for_descriptor_and_precision(self) -> None:
+        cube_v, cube_f = _make_box_mesh_mm(80.0, 80.0, 80.0)
+        sha_base = compute_cad_sha256(
+            cube_v, cube_f, num_views=12, patch_grid=16, descriptor_id="dinov2_v1", precision="fp16"
+        )
+        sha_same = compute_cad_sha256(
+            cube_v, cube_f, num_views=12, patch_grid=16, descriptor_id="dinov2_v1", precision="fp16"
+        )
+        sha_diff_desc = compute_cad_sha256(
+            cube_v, cube_f, num_views=12, patch_grid=16, descriptor_id="dinov2_v2", precision="fp16"
+        )
+        sha_diff_prec = compute_cad_sha256(
+            cube_v, cube_f, num_views=12, patch_grid=16, descriptor_id="dinov2_v1", precision="fp32"
+        )
+        self.assertEqual(sha_base, sha_same)
+        self.assertNotEqual(sha_base, sha_diff_desc)
+        self.assertNotEqual(sha_base, sha_diff_prec)
+
+        calls = 0
+
+        def counting_encoder(crops: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            nonlocal calls
+            calls += 1
+            return _deterministic_crop_encoder(crops)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "tpl_cache"
+            b1 = build_or_load_template_bank(
+                "obj",
+                cube_v,
+                cube_f,
+                counting_encoder,
+                cache_dir=cache_dir,
+                num_views=12,
+                descriptor_id="dinov2_v1",
+                precision="fp16",
+            )
+            self.assertEqual(calls, 1)
+            self.assertEqual(b1.cad_sha256, sha_base)
+
+            # Same descriptor_id + precision hits disk cache.
+            build_or_load_template_bank(
+                "obj",
+                cube_v,
+                cube_f,
+                counting_encoder,
+                cache_dir=cache_dir,
+                num_views=12,
+                descriptor_id="dinov2_v1",
+                precision="fp16",
+            )
+            self.assertEqual(calls, 1)
+
+            # Changing descriptor_id or precision invalidates the cache.
+            b2 = build_or_load_template_bank(
+                "obj",
+                cube_v,
+                cube_f,
+                counting_encoder,
+                cache_dir=cache_dir,
+                num_views=12,
+                descriptor_id="dinov2_v2",
+                precision="fp16",
+            )
+            self.assertEqual(calls, 2)
+            self.assertEqual(b2.cad_sha256, sha_diff_desc)
+
+            b3 = build_or_load_template_bank(
+                "obj",
+                cube_v,
+                cube_f,
+                counting_encoder,
+                cache_dir=cache_dir,
+                num_views=12,
+                descriptor_id="dinov2_v1",
+                precision="fp32",
+            )
+            self.assertEqual(calls, 3)
+            self.assertEqual(b3.cad_sha256, sha_diff_prec)
+
+    def test_corrupt_truncated_and_bad_zlib_npz_rebuilds_cleanly(self) -> None:
+        cube_v, cube_f = _make_box_mesh_mm(60.0, 60.0, 60.0)
+        calls = 0
+
+        def counting_encoder(crops: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            nonlocal calls
+            calls += 1
+            return _deterministic_crop_encoder(crops)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "tpl_cache"
+            bank1 = build_or_load_template_bank(
+                "obj", cube_v, cube_f, counting_encoder, cache_dir=cache_dir, num_views=6
+            )
+            self.assertEqual(calls, 1)
+            npz_files = list(cache_dir.glob("*.npz"))
+            self.assertEqual(len(npz_files), 1)
+            npz_path = npz_files[0]
+
+            # Truncate valid zip mid-file (triggers BadZipFile / EOFError).
+            valid_bytes = npz_path.read_bytes()
+            npz_path.write_bytes(valid_bytes[: max(16, len(valid_bytes) // 3)])
+            bank2 = build_or_load_template_bank(
+                "obj", cube_v, cube_f, counting_encoder, cache_dir=cache_dir, num_views=6
+            )
+            self.assertEqual(calls, 2)
+            self.assertEqual(bank2.cad_sha256, bank1.cad_sha256)
+
+            # Write a valid zip container whose compressed entry payload is corrupted (zlib.error).
+            with zipfile.ZipFile(npz_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("cad_sha256.npy", bytes(range(256)) * 4)
+            raw = bytearray(npz_path.read_bytes())
+            # Flip 2 bytes inside the deflated stream right after the 30-byte local header + filename.
+            header_end = 30 + len("cad_sha256.npy")
+            raw[header_end + 1] ^= 0xFF
+            raw[header_end + 2] ^= 0xFF
+            npz_path.write_bytes(bytes(raw))
+
+            bank3 = build_or_load_template_bank(
+                "obj", cube_v, cube_f, counting_encoder, cache_dir=cache_dir, num_views=6
+            )
+            self.assertEqual(calls, 3)
+            self.assertEqual(bank3.cad_sha256, bank1.cad_sha256)
+
+    def test_readonly_cache_dir_falls_back_in_memory(self) -> None:
+        cube_v, cube_f = _make_box_mesh_mm(60.0, 60.0, 60.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            ro_dir = Path(tmp) / "ro_cache"
+            ro_dir.mkdir(parents=True)
+            os.chmod(ro_dir, stat.S_IRUSR | stat.S_IXUSR)
+            try:
+                # Also mock mkstemp PermissionError when running as root so test always exercises OSError path.
+                if os.geteuid() == 0:
+                    ctx = mock.patch(
+                        "foundationpose_perception_pipeline.inference.cad_seg.templates.tempfile.mkstemp",
+                        side_effect=PermissionError("read-only filesystem"),
+                    )
+                else:
+                    ctx = mock.patch.dict(os.environ, {}, clear=False)
+                with ctx, self.assertLogs(
+                    "foundationpose_perception_pipeline.inference.cad_seg.templates", level="WARNING"
+                ):
+                    bank = build_or_load_template_bank(
+                        "obj",
+                        cube_v,
+                        cube_f,
+                        _deterministic_crop_encoder,
+                        cache_dir=ro_dir,
+                        num_views=6,
+                    )
+                self.assertEqual(bank.cls_tokens.shape, (6, 16))
+                self.assertEqual(list(ro_dir.glob("*.npz")), [])
+            finally:
+                os.chmod(ro_dir, stat.S_IRWXU)
+
+    def test_build_template_bank_validates_descriptor_shapes_before_saving(self) -> None:
+        cube_v, cube_f = _make_box_mesh_mm(60.0, 60.0, 60.0)
+        bad_encoders = [
+            # Wrong cls_tokens ndim.
+            lambda crops: (
+                np.ones((crops.shape[0], 1, 16), dtype=np.float32),
+                np.ones((crops.shape[0], 256, 16), dtype=np.float32),
+            ),
+            # Wrong patch count.
+            lambda crops: (
+                np.ones((crops.shape[0], 16), dtype=np.float32),
+                np.ones((crops.shape[0], 64, 16), dtype=np.float32),
+            ),
+            # Mismatched embed dim between CLS and patch tokens.
+            lambda crops: (
+                np.ones((crops.shape[0], 16), dtype=np.float32),
+                np.ones((crops.shape[0], 256, 32), dtype=np.float32),
+            ),
+            # Wrong view count.
+            lambda crops: (
+                np.ones((crops.shape[0] + 1, 16), dtype=np.float32),
+                np.ones((crops.shape[0] + 1, 256, 16), dtype=np.float32),
+            ),
+        ]
+        for bad_enc in bad_encoders:
+            with tempfile.TemporaryDirectory() as tmp:
+                cache_dir = Path(tmp) / "tpl_cache"
+                with self.assertRaises(ValueError):
+                    build_or_load_template_bank(
+                        "obj",
+                        cube_v,
+                        cube_f,
+                        bad_enc,
+                        cache_dir=cache_dir,
+                        num_views=6,
+                        patch_grid=16,
+                    )
+                self.assertFalse(cache_dir.exists() and any(cache_dir.glob("*.npz")))
+
 
 class AmgTest(unittest.TestCase):
     def test_sample_depth_filtered_grid_filters_and_falls_back(self) -> None:
@@ -304,22 +626,75 @@ class AmgTest(unittest.TestCase):
         self.assertTrue(np.all((pts_all[:, 0] > 0) & (pts_all[:, 0] < 160)))
         self.assertTrue(np.all((pts_all[:, 1] > 0) & (pts_all[:, 1] < 120)))
 
-        # Left half valid (1.0m), right half invalid (0, NaN, out-of-range).
+        # Left half valid in-range (1.0m); top-right missing depth (0 / NaN -> KEPT);
+        # bottom-right valid out-of-range (5.0m -> DROPPED).
         depth = np.zeros((60, 80), dtype=np.float32)
         depth[:, :40] = 1.0
-        depth[:30, 40:] = np.nan
+        depth[:15, 40:] = np.nan
+        depth[15:30, 40:] = 0.0
         depth[30:, 40:] = 5.0
         pts_filtered = sample_depth_filtered_grid(
             120, 160, grid_size=8, depth_m=depth, min_depth_m=0.5, max_depth_m=2.0
         )
-        self.assertEqual(pts_filtered.shape, (32, 2))
-        self.assertTrue(np.all(pts_filtered[:, 0] < 80.0))
+        # 32 left-half + 16 top-right missing-depth seeds = 48 kept; 16 bottom-right dropped.
+        self.assertEqual(pts_filtered.shape, (48, 2))
+        self.assertFalse(np.any((pts_filtered[:, 0] >= 80.0) & (pts_filtered[:, 1] >= 60.0)))
+        self.assertEqual(
+            int(np.count_nonzero((pts_filtered[:, 0] >= 80.0) & (pts_filtered[:, 1] < 60.0))),
+            16,
+        )
 
-        # When filtering drops every point, fall back to the full grid.
+        # Valid too-close depth is also dropped while negative/inf missing depth is kept.
+        depth_close = np.full((60, 80), 0.2, dtype=np.float32)
+        depth_close[:, :40] = -1.0
+        pts_close = sample_depth_filtered_grid(
+            120, 160, grid_size=8, depth_m=depth_close, min_depth_m=0.5, max_depth_m=2.0
+        )
+        self.assertEqual(pts_close.shape, (32, 2))
+        self.assertTrue(np.all(pts_close[:, 0] < 80.0))
+
+        # When filtering drops every point (all valid out-of-range), fall back to the full grid.
         pts_fallback = sample_depth_filtered_grid(
-            120, 160, grid_size=4, depth_m=np.zeros((60, 80), dtype=np.float32)
+            120, 160, grid_size=4, depth_m=np.full((60, 80), 5.0, dtype=np.float32), max_depth_m=2.0
         )
         self.assertEqual(pts_fallback.shape, (16, 2))
+
+    def test_amg_defaults_and_logit_copy_does_not_pin_batch(self) -> None:
+        grid_sig = inspect.signature(sample_depth_filtered_grid)
+        self.assertEqual(grid_sig.parameters["grid_size"].default, 24)
+        amg_sig = inspect.signature(generate_scene_proposals)
+        self.assertEqual(amg_sig.parameters["grid_size"].default, 24)
+        self.assertEqual(amg_sig.parameters["pred_iou_thresh"].default, 0.6)
+        self.assertEqual(amg_sig.parameters["stability_thresh"].default, 0.65)
+
+        seen_logit_bases: list[object] = []
+
+        def tracking_decoder(
+            point_coords: np.ndarray,
+            point_labels: np.ndarray,
+        ) -> tuple[np.ndarray, np.ndarray]:
+            bsz = point_coords.shape[0]
+            logits = np.full((bsz, 3, 32, 32), -4.0, dtype=np.float32)
+            ious = np.full((bsz, 3), 0.1, dtype=np.float32)
+            logits[:, 0, 8:24, 8:24] = 5.0
+            ious[:, 0] = 0.85
+            return logits, ious
+
+        real_resize = cv2.resize
+
+        def spy_resize(src: np.ndarray, dsize: tuple[int, int], **kwargs: object) -> np.ndarray:
+            seen_logit_bases.append(src.base)
+            return real_resize(src, dsize, **kwargs)
+
+        with mock.patch(
+            "foundationpose_perception_pipeline.inference.cad_seg.amg.cv2.resize",
+            side_effect=spy_resize,
+        ):
+            proposals = generate_scene_proposals(
+                tracking_decoder, image_height=80, image_width=100, grid_size=2, batch_size=4
+            )
+        self.assertEqual(proposals.masks.shape, (1, 80, 100))
+        self.assertEqual(seen_logit_bases, [None])
 
     def test_generate_scene_proposals_scaling_stability_and_nms(self) -> None:
         img_h, img_w = 120, 160
@@ -481,8 +856,10 @@ class ScoringTest(unittest.TestCase):
             cad_extents_m=cad_extents,
             cad_diameter_m=cad_diameter,
         )
-        np.testing.assert_array_equal(keep, np.array([1], dtype=np.int64))
+        # Matching mask is kept with high geo score; all-NaN depth hole mask is kept at neutral 0.5.
+        np.testing.assert_array_equal(keep, np.array([1, 3], dtype=np.int64))
         self.assertGreater(float(geo_scores[0]), 0.85)
+        self.assertAlmostEqual(float(geo_scores[1]), 0.5, places=6)
 
         # Graceful neutral fallback when depth or intrinsics are missing.
         keep_no_depth, scores_no_depth = prefilter_by_3d_extent(
@@ -494,6 +871,89 @@ class ScoringTest(unittest.TestCase):
         )
         np.testing.assert_array_equal(keep_no_depth, np.arange(4, dtype=np.int64))
         np.testing.assert_allclose(scores_no_depth, 0.5)
+
+    def test_prefilter_tilted_45deg_plate_preserves_pca_extent(self) -> None:
+        height, width = 240, 320
+        fx = fy = 600.0
+        cx, cy = 160.0, 120.0
+        k_mat = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float32)
+
+        # Render a 0.10m x 0.05m thin plate tilted 45 degrees around the X axis at z0 = 1.0m.
+        # Local coordinates (u in [-0.025, 0.025], v in [-0.05, 0.05]) map to:
+        #   X = u, Y = v * cos(45), Z = 1.0 + v * sin(45).
+        depth_m = np.full((height, width), np.nan, dtype=np.float32)
+        mask = np.zeros((height, width), dtype=bool)
+        cos45 = math.cos(math.radians(45.0))
+        sin45 = math.sin(math.radians(45.0))
+
+        # Inverse-map every pixel to the plane Z - Y = 1.0 (since tan(45) = 1) for exact coverage.
+        yy, xx = np.mgrid[0:height, 0:width]
+        xn = (xx - cx) / fx
+        yn = (yy - cy) / fy
+        denom = 1.0 - yn
+        z_plane = 1.0 / denom
+        x_3d = xn * z_plane
+        y_3d = yn * z_plane
+        v_local = y_3d / cos45
+        inside = (np.abs(x_3d) <= 0.025) & (np.abs(v_local) <= 0.05) & (z_plane > 0.0)
+        # Verify z_plane matches 1.0 + v_local * sin45 identically.
+        np.testing.assert_allclose(z_plane[inside], 1.0 + v_local[inside] * sin45, atol=1e-5)
+
+        mask[inside] = True
+        depth_m[inside] = z_plane[inside].astype(np.float32)
+
+        cad_extents = np.array([0.004, 0.05, 0.10], dtype=np.float32)
+        cad_diameter = math.sqrt(0.004**2 + 0.05**2 + 0.10**2)
+        keep, geo_scores = prefilter_by_3d_extent(
+            mask[None],
+            depth_m=depth_m,
+            camera_matrix=k_mat,
+            cad_extents_m=cad_extents,
+            cad_diameter_m=cad_diameter,
+        )
+        np.testing.assert_array_equal(keep, np.array([0], dtype=np.int64))
+        self.assertGreater(float(geo_scores[0]), 0.85)
+
+        # Adding sparse background-bleed outlier pixels (3.0m wall) must still keep S_geo > 0.85.
+        depth_bleed = depth_m.copy()
+        mask_bleed = mask.copy()
+        mask_bleed[0:2, 0:5] = True
+        depth_bleed[0:2, 0:5] = 3.0
+        keep_b, geo_b = prefilter_by_3d_extent(
+            mask_bleed[None],
+            depth_m=depth_bleed,
+            camera_matrix=k_mat,
+            cad_extents_m=cad_extents,
+            cad_diameter_m=cad_diameter,
+        )
+        np.testing.assert_array_equal(keep_b, np.array([0], dtype=np.int64))
+        self.assertGreater(float(geo_b[0]), 0.85)
+
+    def test_prefilter_keeps_masks_with_fewer_than_three_valid_depth_pixels(self) -> None:
+        height, width = 64, 64
+        k_mat = np.array([[500.0, 0.0, 32.0], [0.0, 500.0, 32.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+        depth_m = np.full((height, width), np.nan, dtype=np.float32)
+        depth_m[10, 10] = 1.0  # 1 valid pixel in mask_one
+        depth_m[30, 30] = 1.0  # 2 valid pixels in mask_two
+        depth_m[30, 31] = 1.0
+
+        mask_zero = np.zeros((height, width), dtype=bool)
+        mask_zero[45:55, 45:55] = True
+        mask_one = np.zeros((height, width), dtype=bool)
+        mask_one[8:18, 8:18] = True
+        mask_two = np.zeros((height, width), dtype=bool)
+        mask_two[28:38, 28:38] = True
+
+        masks = np.stack([mask_zero, mask_one, mask_two], axis=0)
+        keep, geo_scores = prefilter_by_3d_extent(
+            masks,
+            depth_m=depth_m,
+            camera_matrix=k_mat,
+            cad_extents_m=np.array([0.05, 0.05, 0.10], dtype=np.float32),
+            cad_diameter_m=0.12,
+        )
+        np.testing.assert_array_equal(keep, np.array([0, 1, 2], dtype=np.int64))
+        np.testing.assert_allclose(geo_scores, np.array([0.5, 0.5, 0.5], dtype=np.float32))
 
     def test_prepare_masked_crops_masks_background_to_imagenet_mean(self) -> None:
         rgb = np.zeros((100, 100, 3), dtype=np.uint8)
@@ -647,6 +1107,118 @@ class ScoringTest(unittest.TestCase):
         self.assertEqual(eb.shape, (0, 4))
         self.assertEqual(es.shape, (0,))
         self.assertEqual(em.shape, (0, scene_h, scene_w))
+
+    def test_score_single_mask_for_cad_parity_and_default_top_k(self) -> None:
+        self.assertEqual(DEFAULT_TOP_K, 16)
+        score_sig = inspect.signature(score_proposals_for_cad)
+        self.assertEqual(score_sig.parameters["top_k"].default, 16)
+
+        cube_v, cube_f = _make_box_mesh_mm(100.0, 100.0, 100.0)
+        cube_colors = np.tile(np.array([[220, 40, 40]], dtype=np.uint8), (cube_v.shape[0], 1))
+        cube_bank = build_or_load_template_bank(
+            "red_cube",
+            cube_v,
+            cube_f,
+            _deterministic_crop_encoder,
+            vertex_colors=cube_colors,
+            num_views=12,
+        )
+        cube_rgb, cube_mask, _, _ = render_cad_templates(
+            cube_v, cube_f, vertex_colors=cube_colors, num_views=1, image_size=64
+        )
+        scene_h, scene_w = 240, 320
+        scene_rgb = np.full((scene_h, scene_w, 3), 120, dtype=np.uint8)
+        depth_m = np.full((scene_h, scene_w), 1.0, dtype=np.float32)
+        k_mat = np.array([[500.0, 0.0, 160.0], [0.0, 500.0, 120.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+
+        m_cube = np.zeros((scene_h, scene_w), dtype=bool)
+        m_cube[80:144, 30:94] = cube_mask[0]
+        scene_rgb[80:144, 30:94][cube_mask[0]] = cube_rgb[0][cube_mask[0]]
+        ys, xs = np.nonzero(m_cube)
+        box_cube = np.array([xs.min(), ys.min(), xs.max() + 1, ys.max() + 1], dtype=np.float32)
+
+        single_props = SceneProposals(
+            masks=m_cube[None],
+            boxes_xyxy=box_cube[None],
+            iou_scores=np.array([0.82], dtype=np.float32),
+            stability_scores=np.array([0.9], dtype=np.float32),
+        )
+        _, batch_scores_depth, _ = score_proposals_for_cad(
+            single_props,
+            scene_rgb,
+            cube_bank,
+            _deterministic_crop_encoder,
+            depth_m=depth_m,
+            camera_matrix=k_mat,
+            confidence_threshold=0.0,
+            top_k=1,
+        )
+        single_score_depth = score_single_mask_for_cad(
+            m_cube,
+            box_cube,
+            0.82,
+            scene_rgb,
+            cube_bank,
+            _deterministic_crop_encoder,
+            depth_m=depth_m,
+            camera_matrix=k_mat,
+        )
+        self.assertAlmostEqual(single_score_depth, float(batch_scores_depth[0]), places=6)
+
+        _, batch_scores_nodepth, _ = score_proposals_for_cad(
+            single_props,
+            scene_rgb,
+            cube_bank,
+            _deterministic_crop_encoder,
+            confidence_threshold=0.0,
+            top_k=1,
+        )
+        single_score_nodepth = score_single_mask_for_cad(
+            m_cube,
+            box_cube,
+            0.82,
+            scene_rgb,
+            cube_bank,
+            _deterministic_crop_encoder,
+        )
+        self.assertAlmostEqual(single_score_nodepth, float(batch_scores_nodepth[0]), places=6)
+
+        # Edge cases: empty mask, NaN IoU, and 3D-extent-rejected background mask all score 0.0.
+        self.assertEqual(
+            score_single_mask_for_cad(
+                np.zeros((scene_h, scene_w), dtype=bool),
+                box_cube,
+                0.9,
+                scene_rgb,
+                cube_bank,
+                _deterministic_crop_encoder,
+            ),
+            0.0,
+        )
+        self.assertEqual(
+            score_single_mask_for_cad(
+                m_cube,
+                box_cube,
+                float("nan"),
+                scene_rgb,
+                cube_bank,
+                _deterministic_crop_encoder,
+            ),
+            0.0,
+        )
+        self.assertEqual(
+            score_single_mask_for_cad(
+                np.ones((scene_h, scene_w), dtype=bool),
+                np.array([0.0, 0.0, float(scene_w), float(scene_h)], dtype=np.float32),
+                0.95,
+                scene_rgb,
+                cube_bank,
+                _deterministic_crop_encoder,
+                depth_m=depth_m,
+                camera_matrix=k_mat,
+            ),
+            0.0,
+        )
 
 
 if __name__ == "__main__":

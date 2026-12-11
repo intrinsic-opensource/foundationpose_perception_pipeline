@@ -71,7 +71,7 @@ from foundationpose_perception_pipeline.inference.depth import (
     add_backend_arguments,
     depth_backend_choices,
 )
-from foundationpose_perception_pipeline.inference.detect import SEGMENTATION_BACKENDS
+from foundationpose_perception_pipeline.inference.detect import add_segmentation_arguments
 from foundationpose_perception_pipeline.inference.source import (
     add_source_arguments,
     depth_source_choices,
@@ -90,14 +90,14 @@ REPO_ROOT = PIPELINE_ROOT.parent
 inject_external_paths(REPO_ROOT, FOUNDATIONPOSE_ROOT_DEFAULT)
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments for the SAM3, depth, and FoundationPose pipeline.
 
     The dataset profile is read first, from `--config`, because it supplies this parser's own
     path and threshold defaults -- so `--help` shows the values a bare run would actually use,
     and a profile's `overrides:` block reaches the CLI.
     """
-    settings = settings_from_argv()
+    settings = settings_from_argv(argv)
     parser = argparse.ArgumentParser(description=__doc__)
     add_config_argument(parser)
     parser.add_argument("--dataset-root", type=Path, default=settings.dataset.root)
@@ -354,41 +354,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--fp-prepare-batch", type=int, default=64)
     parser.add_argument("--fp-n-hypotheses", type=int, default=64)
     parser.add_argument("--fp-n-refine", type=int, default=3)
-    parser.add_argument("--sam3-models-dir", type=Path, default=None, help="Directory containing exported SAM3 engines and vocabulary.")
-    parser.add_argument(
-        "--segmentation-backend",
-        choices=list(SEGMENTATION_BACKENDS),
-        default="sam3",
-        help="Segmentation backend for proposal generation ('sam3' or 'cad_sam21_tiny').",
-    )
-    parser.add_argument(
-        "--cad-models-dir",
-        type=Path,
-        default=None,
-        help="Directory containing exported CAD-guided segmentation ONNX/TensorRT models.",
-    )
-    parser.add_argument(
-        "--cad-grid-size",
-        type=int,
-        default=16,
-        help="AMG prompt grid resolution (N x N points) for CAD-guided segmentation.",
-    )
-    parser.add_argument(
-        "--cad-top-k",
-        type=int,
-        default=5,
-        help="Maximum proposals per target kept by CAD-guided segmentation.",
-    )
-    parser.add_argument(
-        "--trt-precision",
-        choices=["fp16", "bf16", "fp32"],
-        default="fp16",
-        help="TensorRT precision for CAD-guided segmentation engines.",
-    )
+    add_segmentation_arguments(parser)
     parser.add_argument("--overwrite-depth", action="store_true")
     parser.add_argument("--overwrite-results", action="store_true")
     parser.add_argument("--max-scenes", type=int, default=None)
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def main() -> None:

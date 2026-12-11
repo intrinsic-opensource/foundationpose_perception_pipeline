@@ -3,10 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Depth-filtered Automatic Mask Generation (AMG) over a SAM-style point decoder.
 
-Samples a regular point grid over the scene image, optionally drops points lacking valid depth or
-lying outside ``[min_depth_m, max_depth_m]``, queries a batched point-prompt mask decoder, computes
-SAM stability scores, filters low-quality or tiny masks, and deduplicates overlapping proposals
-via exact score-ordered mask NMS.
+Samples a regular point grid over the scene image, optionally drops points whose valid depth
+lies outside ``[min_depth_m, max_depth_m]`` (while preserving depth-hole seeds), queries a batched
+point-prompt mask decoder, computes SAM stability scores, filters low-quality or tiny masks, and
+deduplicates overlapping proposals via exact score-ordered mask NMS.
 """
 
 from __future__ import annotations
@@ -41,17 +41,19 @@ def sample_depth_filtered_grid(
     height: int,
     width: int,
     *,
-    grid_size: int = 16,
+    grid_size: int = 24,
     depth_m: np.ndarray | None = None,
     min_depth_m: float | None = None,
     max_depth_m: float | None = None,
 ) -> np.ndarray:
-    """Sample a uniform ``grid_size x grid_size`` point grid, optionally filtered by valid depth.
+    """Sample a uniform ``grid_size x grid_size`` point grid, optionally filtered by depth bounds.
 
     Points are placed at the centers of ``grid_size x grid_size`` uniform cells in original image
     pixel coordinates ``(x, y)``. When ``depth_m`` is provided, points whose sampled depth is
-    non-finite, ``<= 0``, or outside ``[min_depth_m, max_depth_m]`` are dropped; if depth
-    filtering removes every point, the unfiltered full grid is returned as a fallback.
+    finite and positive (``> 0``) and outside ``[min_depth_m, max_depth_m]`` are dropped; points
+    on missing-depth holes (``<= 0`` or non-finite/``NaN``) are kept so reflective or dark stereo
+    holes still receive AMG seeds. If filtering removes every point, the unfiltered full grid is
+    returned as a fallback.
 
     Args:
         height: Original RGB image height in pixels.
@@ -89,13 +91,14 @@ def sample_depth_filtered_grid(
     dy = np.clip(np.floor(points[:, 1] * (float(dh) / float(height))).astype(np.int64), 0, dh - 1)
     sampled_depth = depth_arr[dy, dx]
 
-    valid = np.isfinite(sampled_depth) & (sampled_depth > 0.0)
+    has_valid_depth = np.isfinite(sampled_depth) & (sampled_depth > 0.0)
+    out_of_range = np.zeros(points.shape[0], dtype=bool)
     if min_depth_m is not None:
-        valid &= sampled_depth >= float(min_depth_m)
+        out_of_range |= has_valid_depth & (sampled_depth < float(min_depth_m))
     if max_depth_m is not None:
-        valid &= sampled_depth <= float(max_depth_m)
+        out_of_range |= has_valid_depth & (sampled_depth > float(max_depth_m))
 
-    filtered = points[valid]
+    filtered = points[~out_of_range]
     if filtered.shape[0] == 0:
         return points
     return np.ascontiguousarray(filtered, dtype=np.float32)
@@ -197,13 +200,13 @@ def generate_scene_proposals(
     image_height: int,
     image_width: int,
     encoder_size: int = 1024,
-    grid_size: int = 16,
+    grid_size: int = 24,
     batch_size: int = 64,
     depth_m: np.ndarray | None = None,
     min_depth_m: float | None = None,
     max_depth_m: float | None = None,
-    pred_iou_thresh: float = 0.7,
-    stability_thresh: float = 0.75,
+    pred_iou_thresh: float = 0.6,
+    stability_thresh: float = 0.65,
     nms_iou_thresh: float = 0.7,
     min_mask_pixels: int = 64,
 ) -> SceneProposals:
@@ -320,7 +323,7 @@ def generate_scene_proposals(
             if box_low is None:
                 continue
 
-            cand_logits_low.append(logits_hw)
+            cand_logits_low.append(logits_hw.copy())
             cand_masks_low.append(mask_low)
             cand_boxes_low.append(box_low)
             cand_areas_low.append(area_low)

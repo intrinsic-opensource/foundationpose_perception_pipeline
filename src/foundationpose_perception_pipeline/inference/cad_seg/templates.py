@@ -10,12 +10,15 @@ encoder callback, and caches the resulting descriptors to disk keyed by a geomet
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import math
 import os
 import re
 import tempfile
+import zipfile
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -83,6 +86,43 @@ def l2_normalize(array: np.ndarray, axis: int = -1, eps: float = 1e-8) -> np.nda
     return arr / np.maximum(norms, eps)
 
 
+def ensure_rgb_uint8(image: np.ndarray) -> np.ndarray:
+    """Validate and convert an RGB image array to ``uint8`` with shape ``(H, W, 3)``.
+
+    Accepts ``(H, W, 3)`` ``uint8`` arrays directly, scales floating-point arrays in ``[0, 1]``
+    by ``255.0``, handles floating-point arrays already in ``[0, 255]``, clips to ``[0, 255]``,
+    and raises ``ValueError`` for unsupported shapes or dtypes.
+
+    Args:
+        image: Input RGB image array of shape ``(H, W, 3)``.
+
+    Returns:
+        ``uint8`` array of shape ``(H, W, 3)``.
+
+    Raises:
+        ValueError: If ``image`` does not have shape ``(H, W, 3)`` or has an unsupported dtype.
+    """
+    arr = np.asarray(image)
+    if arr.ndim != 3 or arr.shape[2] != 3:
+        raise ValueError(f"Expected RGB image with shape (H, W, 3), got {arr.shape}")
+
+    if arr.dtype == np.uint8:
+        return arr
+
+    if np.issubdtype(arr.dtype, np.floating):
+        if arr.size == 0:
+            return np.empty(arr.shape, dtype=np.uint8)
+        rgb_f = arr.astype(np.float32, copy=False)
+        if not np.all(np.isfinite(rgb_f)):
+            rgb_f = np.nan_to_num(rgb_f, nan=0.0, posinf=255.0, neginf=0.0)
+        scale = 255.0 if float(rgb_f.max()) <= 1.0 else 1.0
+        return np.clip(np.rint(rgb_f * scale), 0.0, 255.0).astype(np.uint8)
+
+    raise ValueError(
+        f"Unsupported RGB image dtype {arr.dtype}; expected uint8 or floating-point"
+    )
+
+
 def crop_and_normalize_masked_rgb(
     rgb: np.ndarray,
     mask: np.ndarray,
@@ -110,19 +150,13 @@ def crop_and_normalize_masked_rgb(
     Returns:
         Tuple of ``(crop_chw [3, crop_size, crop_size] float32, patch_fg [patch_grid^2] bool)``.
     """
-    height, width = rgb.shape[:2]
+    rgb_u8 = ensure_rgb_uint8(rgb)
+    height, width = rgb_u8.shape[:2]
     mask_bool = np.asarray(mask, dtype=bool)
     if mask_bool.shape != (height, width):
         mask_bool = (
             cv2.resize(mask_bool.astype(np.uint8), (width, height), interpolation=cv2.INTER_NEAREST) > 0
         )
-
-    if rgb.dtype == np.uint8:
-        rgb_u8 = rgb
-    else:
-        rgb_f = np.asarray(rgb, dtype=np.float32)
-        scale = 255.0 if (rgb_f.size > 0 and float(rgb_f.max()) <= 1.0) else 1.0
-        rgb_u8 = np.clip(np.round(rgb_f * scale), 0.0, 255.0).astype(np.uint8)
 
     x0 = y0 = x1 = y1 = 0.0
     valid_box = False
@@ -546,9 +580,6 @@ def render_cad_templates(
     rgb_out = np.zeros((num_views, image_size, image_size, 3), dtype=np.uint8)
     masks_out = np.zeros((num_views, image_size, image_size), dtype=bool)
 
-    f_i0 = render_f[:, 0]
-    f_i1 = render_f[:, 1]
-    f_i2 = render_f[:, 2]
     fill_convex = cv2.fillConvexPoly
 
     for view_idx in range(num_views):
@@ -563,11 +594,16 @@ def render_cad_templates(
         uv_i32[:, 1] = np.rint(v_coord).astype(np.int32)
 
         n_cam = face_normals @ rot.T
-        z_face = (z_v[f_i0] + z_v[f_i1] + z_v[f_i2]) * (1.0 / 3.0)
+        c_cam = face_centers @ rot.T
+        c_cam[:, 2] += cam_dist
+        z_face = c_cam[:, 2]
+        cam_dots = np.einsum("ij,ij->i", n_cam, c_cam)
 
         if cull_backfaces:
-            # Keep slightly grazing faces (+0.08) so silhouette edges stay watertight.
-            visible = n_cam[:, 2] < 0.08
+            # Perspective back-face test: dot(n_cam, face_center_cam) < 0 means front-facing.
+            # Keep a small positive grazing margin (0.08 * cam_dist) so silhouettes and recessed
+            # inward-facing walls remain watertight under perspective projection.
+            visible = cam_dots < (0.08 * cam_dist)
             vis_idx = np.nonzero(visible)[0]
         else:
             vis_idx = np.arange(render_f.shape[0], dtype=np.int64)
@@ -580,7 +616,7 @@ def render_cad_templates(
 
         n_vis = n_cam[order]
         # Flip normals pointing away from the camera for two-sided Lambertian shading.
-        away = n_vis[:, 2] > 0.0
+        away = cam_dots[order] > 0.0
         if np.any(away):
             n_vis = n_vis.copy()
             n_vis[away] = -n_vis[away]
@@ -622,18 +658,41 @@ def render_cad_templates(
     return rgb_out, masks_out, extents_m, diameter_m
 
 
-def _compute_cad_sha256(
+def compute_cad_sha256(
     vertices_mm: np.ndarray,
     faces: np.ndarray,
-    vertex_colors: np.ndarray | None,
     *,
-    num_views: int,
-    patch_grid: int,
+    vertex_colors: np.ndarray | None = None,
+    num_views: int = 42,
+    patch_grid: int = 16,
+    descriptor_id: str = "",
+    precision: str = "",
 ) -> str:
-    """Compute a deterministic SHA-256 hex digest from CAD geometry, colors, and bank params."""
+    """Compute a deterministic SHA-256 hex digest from CAD geometry, colors, and bank params.
+
+    Args:
+        vertices_mm: Mesh vertex coordinates in millimeters, shape ``(N, 3)``.
+        faces: Triangle vertex indices, shape ``(F, 3)``.
+        vertex_colors: Optional per-vertex RGB colors, shape ``(N, 3)``.
+        num_views: Number of rendered viewpoints.
+        patch_grid: Side length of the DINOv2 patch grid.
+        descriptor_id: Optional identifier/fingerprint of the descriptor model or plan file.
+        precision: Optional inference precision string (e.g., ``"fp16"``, ``"fp32"``).
+
+    Returns:
+        Deterministic 64-character lowercase SHA-256 hex digest.
+    """
     hasher = hashlib.sha256()
     hasher.update(TEMPLATE_CACHE_VERSION)
-    hasher.update(f"|v={num_views}|p={patch_grid}|".encode("ascii"))
+    desc_bytes = descriptor_id.encode("utf-8")
+    prec_bytes = precision.encode("utf-8")
+    hasher.update(
+        f"|v={num_views}|p={patch_grid}|dlen={len(desc_bytes)}|".encode("ascii")
+    )
+    hasher.update(desc_bytes)
+    hasher.update(f"|plen={len(prec_bytes)}|".encode("ascii"))
+    hasher.update(prec_bytes)
+    hasher.update(b"|")
 
     verts_c = np.ascontiguousarray(vertices_mm, dtype=np.float32)
     faces_c = np.ascontiguousarray(faces, dtype=np.int32)
@@ -669,7 +728,7 @@ def _try_load_cached_bank(
     if not cache_path.is_file():
         return None
     try:
-        with np.load(cache_path, allow_pickle=False) as data:
+        with cache_path.open("rb") as fh, np.load(fh, allow_pickle=False) as data:
             stored_sha = str(data["cad_sha256"].item())
             if stored_sha != expected_sha256:
                 return None
@@ -679,7 +738,7 @@ def _try_load_cached_bank(
             extents_m = np.asarray(data["extents_m"], dtype=np.float32)
             diameter_m = float(data["diameter_m"].item())
             template_areas = np.asarray(data["template_areas"], dtype=np.float32)
-    except (OSError, ValueError, KeyError) as exc:
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile, zlib.error, EOFError) as exc:
         logger.warning("Ignoring corrupt CAD template cache %s: %s", cache_path, exc)
         return None
 
@@ -687,9 +746,10 @@ def _try_load_cached_bank(
     if (
         cls_tokens.ndim != 2
         or cls_tokens.shape[0] != num_views
+        or cls_tokens.shape[1] == 0
         or patch_tokens.ndim != 3
-        or patch_tokens.shape[0] != num_views
-        or patch_tokens.shape[1] != expected_patches
+        or patch_tokens.shape[:2] != (num_views, expected_patches)
+        or cls_tokens.shape[1] != patch_tokens.shape[2]
         or patch_fg_masks.shape != (num_views, expected_patches)
         or extents_m.shape != (3,)
         or template_areas.shape != (num_views,)
@@ -709,12 +769,17 @@ def _try_load_cached_bank(
 
 
 def _save_cached_bank(cache_path: Path, bank: CadTemplateBank) -> None:
-    """Atomically persist a ``CadTemplateBank`` as a compressed ``.npz`` archive."""
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_cad_bank_", suffix=".npz", dir=str(cache_path.parent))
-    os.close(fd)
-    tmp_path = Path(tmp_name)
+    """Best-effort atomic persistence of a ``CadTemplateBank`` as a compressed ``.npz`` archive."""
+    tmp_path: Path | None = None
     try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".tmp_cad_bank_",
+            suffix=".npz",
+            dir=str(cache_path.parent),
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_name)
         np.savez_compressed(
             tmp_path,
             cad_sha256=np.array(bank.cad_sha256),
@@ -726,9 +791,16 @@ def _save_cached_bank(cache_path: Path, bank: CadTemplateBank) -> None:
             template_areas=bank.template_areas,
         )
         os.replace(tmp_path, cache_path)
+    except OSError as exc:
+        logger.warning(
+            "Failed to save CAD template cache %s (continuing in-memory): %s",
+            cache_path,
+            exc,
+        )
     finally:
-        if tmp_path.exists():
-            tmp_path.unlink()
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
 
 
 def build_or_load_template_bank(
@@ -741,14 +813,17 @@ def build_or_load_template_bank(
     vertex_colors: np.ndarray | None = None,
     num_views: int = 42,
     patch_grid: int = 16,
+    descriptor_id: str = "",
+    precision: str = "",
 ) -> CadTemplateBank:
     """Build or load a cached multi-view DINOv2 template bank for a CAD model.
 
-    Computes a deterministic SHA-256 hash of the mesh geometry and optional vertex colors. If
-    ``cache_dir`` contains a matching compressed ``.npz`` archive, it is loaded directly without
-    rendering or running ``encode_crops_fn``. Otherwise, renders ``num_views`` shaded templates,
-    tightly crops and ImageNet-normalizes them to ``224x224``, encodes them in batches of at most
-    64 via ``encode_crops_fn``, and saves the cache if ``cache_dir`` is provided.
+    Computes a deterministic SHA-256 hash of the mesh geometry, optional vertex colors, and
+    descriptor configuration. If ``cache_dir`` contains a matching compressed ``.npz`` archive,
+    it is loaded directly without rendering or running ``encode_crops_fn``. Otherwise, renders
+    ``num_views`` shaded templates, tightly crops and ImageNet-normalizes them to ``224x224``,
+    encodes them in batches of at most 64 via ``encode_crops_fn``, validates descriptor shapes,
+    and best-effort saves the cache if ``cache_dir`` is provided.
 
     Args:
         cad_key: Human-readable identifier for the CAD object (used in cache filenames).
@@ -760,16 +835,26 @@ def build_or_load_template_bank(
         vertex_colors: Optional per-vertex RGB colors, shape ``(N, 3)``.
         num_views: Number of rendered viewpoints.
         patch_grid: Side length of the DINOv2 patch grid (16 for ViT-S/14 at 224x224).
+        descriptor_id: Optional identifier/fingerprint of the descriptor model or plan file.
+        precision: Optional inference precision string (e.g., ``"fp16"``, ``"fp32"``).
 
     Returns:
         Populated ``CadTemplateBank`` with L2-normalized CLS and patch tokens.
+
+    Raises:
+        ValueError: If ``patch_grid < 1`` or ``encode_crops_fn`` returns mismatched shapes.
     """
-    cad_sha256 = _compute_cad_sha256(
+    if patch_grid < 1:
+        raise ValueError(f"patch_grid must be >= 1, got {patch_grid}")
+
+    cad_sha256 = compute_cad_sha256(
         vertices_mm,
         faces,
-        vertex_colors,
+        vertex_colors=vertex_colors,
         num_views=num_views,
         patch_grid=patch_grid,
+        descriptor_id=descriptor_id,
+        precision=precision,
     )
 
     cache_path: Path | None = None
@@ -817,6 +902,22 @@ def build_or_load_template_bank(
 
     cls_tokens = l2_normalize(np.concatenate(cls_batches, axis=0), axis=-1)
     patch_tokens = l2_normalize(np.concatenate(patch_batches, axis=0), axis=-1)
+
+    expected_patches = patch_grid * patch_grid
+    if (
+        cls_tokens.ndim != 2
+        or cls_tokens.shape[0] != num_views
+        or cls_tokens.shape[1] == 0
+        or patch_tokens.ndim != 3
+        or patch_tokens.shape[:2] != (num_views, expected_patches)
+        or cls_tokens.shape[1] != patch_tokens.shape[2]
+    ):
+        raise ValueError(
+            "encode_crops_fn returned incompatible descriptor shapes: "
+            f"cls_tokens={cls_tokens.shape}, patch_tokens={patch_tokens.shape}; "
+            f"expected cls_tokens=({num_views}, D>0) and "
+            f"patch_tokens=({num_views}, {expected_patches}, D)"
+        )
 
     bank = CadTemplateBank(
         cad_sha256=cad_sha256,

@@ -31,9 +31,12 @@ SCORE_WEIGHT_SEM: float = 0.425
 SCORE_WEIGHT_APP: float = 0.425
 SCORE_WEIGHT_GEO: float = 0.15
 TOP_TEMPLATE_VIEWS: int = 5
+DEFAULT_TOP_K: int = 16
 
 _MAX_DEPTH_SAMPLE_POINTS: int = 4096
 _MIN_DEPTH_POINTS: int = 3
+_DEPTH_MAD_OUTLIER_SIGMAS: float = 4.0
+_DEPTH_MAD_FLOOR_M: float = 0.05
 # 5th-to-95th percentile covers 90% of a uniform linear span; dividing corrects the bias.
 _PERCENTILE_SPAN_FACTOR: float = 0.90
 _GEO_LOG_SIGMA: float = 0.50
@@ -55,9 +58,13 @@ def _compute_3d_pca_extents(
         xs = xs[idx]
         depth_vals = depth_vals[idx]
 
-    # Trim depth outliers (e.g. mask bleed onto a distant background wall) before PCA.
-    z_lo, z_hi = np.percentile(depth_vals, (5.0, 95.0))
-    inlier = (depth_vals >= z_lo) & (depth_vals <= z_hi)
+    # Reject only extreme depth outliers (e.g. mask bleed onto a distant background wall) via a
+    # wide MAD gate so tilted surfaces are not shaved prior to PCA.
+    z_med = float(np.median(depth_vals))
+    abs_dev = np.abs(depth_vals - z_med)
+    mad = float(np.median(abs_dev))
+    outlier_thresh = max(_DEPTH_MAD_OUTLIER_SIGMAS * mad, _DEPTH_MAD_FLOOR_M)
+    inlier = abs_dev <= outlier_thresh
     if int(np.count_nonzero(inlier)) >= _MIN_DEPTH_POINTS:
         ys = ys[inlier]
         xs = xs[inlier]
@@ -86,10 +93,11 @@ def _compute_3d_pca_extents(
     axis_lo, axis_hi = np.percentile(centered, (5.0, 95.0), axis=0)
     axis_spans = np.sort(np.maximum((axis_hi - axis_lo) / _PERCENTILE_SPAN_FACTOR, 0.0))
 
-    # Compare the two dominant 2.5D spans (mid * max) to avoid degenerate-eigenvalue 45-deg bloat.
-    pca_area = float(pca_spans[1] * pca_spans[2])
-    axis_area = float(axis_spans[1] * axis_spans[2])
-    return (pca_spans if pca_area < axis_area else axis_spans).astype(np.float64)
+    # Compare 3D bounding volumes so tilted objects keep their tight PCA extents while degenerate
+    # axis-aligned squares avoid arbitrary 45-degree in-plane eigenvector bloat.
+    pca_vol = float(np.prod(np.maximum(pca_spans, 1e-6)))
+    axis_vol = float(np.prod(np.maximum(axis_spans, 1e-6)))
+    return (pca_spans if pca_vol <= axis_vol else axis_spans).astype(np.float64)
 
 
 def _geometric_consistency_score(
@@ -192,6 +200,8 @@ def prefilter_by_3d_extent(
 
         ys, xs = np.nonzero(mask_d)
         if ys.size < _MIN_DEPTH_POINTS:
+            keep_indices.append(idx)
+            geo_scores.append(0.5)
             continue
         z_vals = depth_arr[ys, xs]
         valid = np.isfinite(z_vals) & (z_vals > 0.0)
@@ -201,6 +211,8 @@ def prefilter_by_3d_extent(
 
         obs_ext = _compute_3d_pca_extents(ys, xs, z_vals, k_mat)
         if obs_ext is None:
+            keep_indices.append(idx)
+            geo_scores.append(0.5)
             continue
 
         obs_max = float(obs_ext[2])
@@ -309,7 +321,7 @@ def score_proposals_for_cad(
     depth_m: np.ndarray | None = None,
     camera_matrix: np.ndarray | None = None,
     confidence_threshold: float = 0.2,
-    top_k: int = 5,
+    top_k: int = DEFAULT_TOP_K,
     feature_cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] | None = None,
     batch_size: int = 64,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -455,3 +467,69 @@ def score_proposals_for_cad(
         np.ascontiguousarray(combined[sorted_local], dtype=np.float32),
         np.ascontiguousarray(proposals.masks[selected_prop_indices], dtype=bool),
     )
+
+
+def score_single_mask_for_cad(
+    mask: np.ndarray,
+    box_xyxy: np.ndarray,
+    iou_score: float,
+    rgb: np.ndarray,
+    template_bank: CadTemplateBank,
+    encode_crops_fn: Callable[[np.ndarray], tuple[np.ndarray, np.ndarray]],
+    *,
+    depth_m: np.ndarray | None = None,
+    camera_matrix: np.ndarray | None = None,
+) -> float:
+    """Score a single binary mask against a CAD template bank on the same scale as Pass 1.
+
+    Delegates directly to :func:`score_proposals_for_cad` so refined masks use the exact same
+    multi-cue semantic, appearance, geometric, and IoU-prior scoring formula.
+
+    Args:
+        mask: Binary mask of shape ``(H, W)``.
+        box_xyxy: Bounding box ``[x0, y0, x1, y1]`` in pixel coordinates.
+        iou_score: Decoder predicted IoU score for the mask.
+        rgb: Scene RGB image of shape ``(H, W, 3)``.
+        template_bank: Target object's ``CadTemplateBank``.
+        encode_crops_fn: Callable mapping ``float32[B, 3, 224, 224]`` to
+            ``(cls_tokens [B, D], patch_tokens [B, P, D])``.
+        depth_m: Optional depth map in meters, shape ``(Hd, Wd)``.
+        camera_matrix: Optional 3x3 camera intrinsics matching ``depth_m``.
+
+    Returns:
+        Combined multi-cue CAD score in ``[0, 1]`` (``0.0`` if empty, non-finite IoU, or rejected
+        by 3D extent pre-filtering).
+
+    Raises:
+        ValueError: If ``mask`` is not 2D.
+    """
+    mask_2d = np.asarray(mask, dtype=bool)
+    if mask_2d.ndim != 2:
+        raise ValueError(f"Expected 2D mask of shape (H, W), got {mask_2d.shape}")
+
+    iou_val = float(iou_score)
+    if (
+        not np.any(mask_2d)
+        or not math.isfinite(iou_val)
+        or template_bank.cls_tokens.shape[0] == 0
+    ):
+        return 0.0
+
+    box_arr = np.asarray(box_xyxy, dtype=np.float32).reshape(1, 4)
+    single_proposal = SceneProposals(
+        masks=mask_2d[None, :, :],
+        boxes_xyxy=box_arr,
+        iou_scores=np.array([iou_val], dtype=np.float32),
+        stability_scores=np.array([1.0], dtype=np.float32),
+    )
+    _, scores, _ = score_proposals_for_cad(
+        single_proposal,
+        rgb,
+        template_bank,
+        encode_crops_fn,
+        depth_m=depth_m,
+        camera_matrix=camera_matrix,
+        confidence_threshold=0.0,
+        top_k=1,
+    )
+    return float(scores[0]) if scores.size > 0 else 0.0

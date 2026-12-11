@@ -11,21 +11,28 @@ from foundationpose_perception_pipeline.inference.cad_seg.amg import (
     sample_depth_filtered_grid,
 )
 from foundationpose_perception_pipeline.inference.cad_seg.scoring import (
+    DEFAULT_TOP_K,
     prefilter_by_3d_extent,
     prepare_masked_crops,
     score_proposals_for_cad,
+    score_single_mask_for_cad,
 )
 from foundationpose_perception_pipeline.inference.cad_seg.templates import (
     CadTemplateBank,
     build_or_load_template_bank,
+    compute_cad_sha256,
+    ensure_rgb_uint8,
     icosphere_viewpoints,
     render_cad_templates,
 )
 
 __all__ = [
+    "DEFAULT_TOP_K",
     "CadTemplateBank",
     "SceneProposals",
     "build_or_load_template_bank",
+    "compute_cad_sha256",
+    "ensure_rgb_uint8",
     "generate_scene_proposals",
     "icosphere_viewpoints",
     "prefilter_by_3d_extent",
@@ -33,4 +40,5 @@ __all__ = [
     "render_cad_templates",
     "sample_depth_filtered_grid",
     "score_proposals_for_cad",
+    "score_single_mask_for_cad",
 ]

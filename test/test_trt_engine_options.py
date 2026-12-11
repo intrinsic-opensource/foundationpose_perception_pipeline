@@ -8,6 +8,8 @@ Runs without network or GPU via ``PYTHONPATH=src python -m unittest test/test_tr
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import importlib.util
 import io
 import sys
@@ -339,6 +341,8 @@ class CadSegExporterHelpersTest(unittest.TestCase):
         self.assertFalse(args.verify_ort)
         self.assertAlmostEqual(args.verify_atol, 1e-3)
         self.assertEqual(args.dinov2_source, "auto")
+        self.assertEqual(args.dinov2_hf_revision, exporter.DEFAULT_DINOV2_HF_REVISION)
+        self.assertFalse(args.skip_checksum)
 
         parsed = parser.parse_args(
             [
@@ -352,6 +356,9 @@ class CadSegExporterHelpersTest(unittest.TestCase):
                 "5e-4",
                 "--dinov2-source",
                 "hf",
+                "--dinov2-hf-revision",
+                "0123456789abcdef0123456789abcdef01234567",
+                "--skip-checksum",
             ]
         )
         self.assertEqual(parsed.segmenter, "sam21_tiny")
@@ -359,6 +366,8 @@ class CadSegExporterHelpersTest(unittest.TestCase):
         self.assertTrue(parsed.verify_ort)
         self.assertAlmostEqual(parsed.verify_atol, 5e-4)
         self.assertEqual(parsed.dinov2_source, "hf")
+        self.assertEqual(parsed.dinov2_hf_revision, "0123456789abcdef0123456789abcdef01234567")
+        self.assertTrue(parsed.skip_checksum)
 
         with self.assertRaises(SystemExit):
             parser.parse_args(["--segmenter", "unknown_model"])
@@ -418,14 +427,207 @@ class CadSegExporterHelpersTest(unittest.TestCase):
             fake_open.assert_called_once()
 
     def test_ensure_sam21_tiny_checkpoint_override(self) -> None:
+        payload = b"sam21"
+        payload_sha = hashlib.sha256(payload).hexdigest()
         local_pt = self.root / "sam2.1_hiera_tiny.pt"
-        local_pt.write_bytes(b"sam21")
+        local_pt.write_bytes(payload)
+
+        # Default verify_checksum=True rejects a mismatched local checkpoint.
+        with self.assertRaises(ValueError):
+            exporter.ensure_sam21_tiny_checkpoint(self.root / "cache", override=local_pt)
+
+        # Matching SHA-256 succeeds.
+        with patch.object(exporter, "SAM21_TINY_CHECKPOINT_SHA256", payload_sha):
+            self.assertEqual(
+                exporter.ensure_sam21_tiny_checkpoint(self.root / "cache", override=local_pt),
+                local_pt.resolve(),
+            )
+
+        # Explicit opt-out bypasses checksum verification.
         self.assertEqual(
-            exporter.ensure_sam21_tiny_checkpoint(self.root / "cache", override=local_pt),
+            exporter.ensure_sam21_tiny_checkpoint(
+                self.root / "cache",
+                override=local_pt,
+                verify_checksum=False,
+            ),
             local_pt.resolve(),
         )
         with self.assertRaises(FileNotFoundError):
             exporter.ensure_sam21_tiny_checkpoint(self.root / "cache", override=self.root / "nope.pt")
+
+    def test_sam21_checkpoint_sha256_verified_on_download_and_cache(self) -> None:
+        self.assertEqual(len(exporter.SAM21_TINY_CHECKPOINT_SHA256), 64)
+        self.assertEqual(len(exporter.SAM2_PINNED_COMMIT), 40)
+        self.assertEqual(len(exporter.DEFAULT_DINOV2_HF_REVISION), 40)
+        self.assertEqual(len(exporter.DINOV2_TORCHHUB_COMMIT), 40)
+
+        payload = b"verified-sam21-weights"
+        good_sha = hashlib.sha256(payload).hexdigest()
+        cache_dir = self.root / "sam21_cache"
+
+        # 1. Newly downloaded payload with mismatched SHA-256 raises ValueError and writes nothing.
+        bad_open = MagicMock(return_value=io.BytesIO(b"corrupted-download"))
+        with (
+            patch.object(exporter, "SAM21_TINY_CHECKPOINT_SHA256", good_sha),
+            patch.object(exporter.urllib.request, "urlopen", bad_open),
+            self.assertRaises(ValueError),
+        ):
+            exporter.ensure_sam21_tiny_checkpoint(cache_dir)
+        target = cache_dir / exporter.SAM21_TINY_CHECKPOINT_NAME
+        self.assertFalse(target.exists())
+        self.assertEqual(list(cache_dir.glob("*.download.tmp")), [])
+
+        # 2. Newly downloaded payload matching SHA-256 succeeds and persists.
+        good_open = MagicMock(return_value=io.BytesIO(payload))
+        with (
+            patch.object(exporter, "SAM21_TINY_CHECKPOINT_SHA256", good_sha),
+            patch.object(exporter.urllib.request, "urlopen", good_open),
+        ):
+            ckpt = exporter.ensure_sam21_tiny_checkpoint(cache_dir)
+            self.assertEqual(ckpt, target.resolve())
+            self.assertEqual(ckpt.read_bytes(), payload)
+            good_open.assert_called_once()
+
+            # 3. Cached file matching SHA-256 is reused without another network call.
+            ckpt_cached = exporter.ensure_sam21_tiny_checkpoint(cache_dir)
+            self.assertEqual(ckpt_cached, ckpt)
+            good_open.assert_called_once()
+
+        # 4. Tampered cached file raises ValueError before torch.load.
+        target.write_bytes(b"tampered-cached-bytes")
+        with (
+            patch.object(exporter, "SAM21_TINY_CHECKPOINT_SHA256", good_sha),
+            patch.object(exporter.urllib.request, "urlopen", MagicMock(side_effect=AssertionError("unexpected net"))),
+            self.assertRaises(ValueError),
+        ):
+            exporter.ensure_sam21_tiny_checkpoint(cache_dir)
+
+    def test_dinov2_loader_pinning_and_auto_skips_torchhub(self) -> None:
+        class _FakeBackbone:
+            def to(self, *, device: str) -> _FakeBackbone:
+                self.device = device
+                return self
+
+            def float(self) -> _FakeBackbone:
+                return self
+
+            def eval(self) -> _FakeBackbone:
+                return self
+
+        hub_load = MagicMock(return_value=_FakeBackbone())
+        fake_torch = types.SimpleNamespace(hub=types.SimpleNamespace(load=hub_load))
+
+        # auto must NOT fall back to torchhub when both transformers and timm are unavailable.
+        with (
+            patch.object(exporter, "_require_torch", return_value=fake_torch),
+            patch.dict(sys.modules, {"transformers": None, "timm": None}),
+            self.assertRaises(SystemExit),
+        ):
+            exporter.load_dinov2_vits14_model("auto", "cpu")
+        hub_load.assert_not_called()
+
+        # Explicit torchhub pins facebookresearch/dinov2:<sha> and passes trust_repo=True.
+        with patch.object(exporter, "_require_torch", return_value=fake_torch):
+            _model, resolved = exporter.load_dinov2_vits14_model("torchhub", "cpu")
+        self.assertEqual(resolved, "torchhub")
+        hub_load.assert_called_once_with(
+            f"{exporter.DINOV2_TORCHHUB_REPO}:{exporter.DINOV2_TORCHHUB_COMMIT}",
+            exporter.DINOV2_TORCHHUB_MODEL,
+            pretrained=True,
+            trust_repo=True,
+        )
+
+        # hf passes the pinned DEFAULT_DINOV2_HF_REVISION (and respects custom revision override).
+        from_pretrained = MagicMock(return_value=_FakeBackbone())
+        fake_transformers = types.SimpleNamespace(
+            AutoModel=types.SimpleNamespace(from_pretrained=from_pretrained)
+        )
+        with (
+            patch.object(exporter, "_require_torch", return_value=fake_torch),
+            patch.dict(sys.modules, {"transformers": fake_transformers}),
+        ):
+            _model, resolved = exporter.load_dinov2_vits14_model("hf", "cpu")
+            self.assertEqual(resolved, "hf")
+            from_pretrained.assert_called_once_with(
+                exporter.DINOV2_HF_MODEL_ID,
+                revision=exporter.DEFAULT_DINOV2_HF_REVISION,
+            )
+
+            custom_rev = "abcdef0123456789abcdef0123456789abcdef01"
+            from_pretrained.reset_mock()
+            _model, resolved = exporter.load_dinov2_vits14_model("auto", "cpu", hf_revision=custom_rev)
+            self.assertEqual(resolved, "hf")
+            from_pretrained.assert_called_once_with(
+                exporter.DINOV2_HF_MODEL_ID,
+                revision=custom_rev,
+            )
+
+    def test_sam21_wrappers_validate_expected_internal_hooks(self) -> None:
+        fake_torch = _make_fake_torch()
+        incomplete_model = types.SimpleNamespace(forward_image=lambda _img: {})
+        with (
+            patch.object(exporter, "_require_torch", return_value=fake_torch),
+            self.assertRaises(RuntimeError) as ctx,
+        ):
+            exporter.build_sam21_wrappers(incomplete_model)
+        self.assertIn("_prepare_backbone_features", str(ctx.exception))
+        self.assertIn(exporter.SAM2_PINNED_COMMIT, str(ctx.exception))
+
+    def test_export_onnx_graph_is_atomic_and_cleans_up_on_failure(self) -> None:
+        contract = exporter.EXPORT_CONTRACTS["dinov2_vits14"]
+        out_path = self.root / "dinov2_vits14.onnx"
+
+        class _DummyWrapper:
+            def eval(self) -> _DummyWrapper:
+                return self
+
+            def __call__(self, x: Any) -> tuple[Any, Any]:
+                return x, x
+
+        seen_export_targets: list[Path] = []
+
+        def _failing_export(_wrapper: Any, _inputs: Any, target: str, **_kwargs: Any) -> None:
+            tmp = Path(target)
+            seen_export_targets.append(tmp)
+            tmp.write_bytes(b"partial-corrupt-onnx")
+            raise RuntimeError("simulated mid-export crash")
+
+        fake_torch_fail = types.SimpleNamespace(
+            inference_mode=contextlib.nullcontext,
+            onnx=types.SimpleNamespace(export=_failing_export),
+        )
+        with (
+            patch.object(exporter, "_require_torch", return_value=fake_torch_fail),
+            self.assertRaisesRegex(RuntimeError, "simulated mid-export crash"),
+        ):
+            exporter.export_onnx_graph(_DummyWrapper(), (_FakeTensor(np.zeros((1, 2))),), out_path, contract)
+
+        # Target must NOT exist and temporary file must have been removed.
+        self.assertFalse(out_path.exists())
+        self.assertEqual(len(seen_export_targets), 1)
+        self.assertNotEqual(seen_export_targets[0], out_path)
+        self.assertEqual(seen_export_targets[0].parent, out_path.parent)
+        self.assertTrue(seen_export_targets[0].name.endswith(".onnx.tmp"))
+        self.assertFalse(seen_export_targets[0].exists())
+        self.assertEqual(list(self.root.glob("*.onnx.tmp")), [])
+
+        # On success, export writes to temp file and atomically replaces out_path.
+        def _succeeding_export(_wrapper: Any, _inputs: Any, target: str, **_kwargs: Any) -> None:
+            tmp = Path(target)
+            self.assertNotEqual(tmp, out_path)
+            self.assertTrue(tmp.name.endswith(".onnx.tmp"))
+            tmp.write_bytes(b"complete-valid-onnx")
+
+        fake_torch_ok = types.SimpleNamespace(
+            inference_mode=contextlib.nullcontext,
+            onnx=types.SimpleNamespace(export=_succeeding_export),
+        )
+        with patch.object(exporter, "_require_torch", return_value=fake_torch_ok):
+            exporter.export_onnx_graph(_DummyWrapper(), (_FakeTensor(np.zeros((1, 2))),), out_path, contract)
+
+        self.assertTrue(out_path.is_file())
+        self.assertEqual(out_path.read_bytes(), b"complete-valid-onnx")
+        self.assertEqual(list(self.root.glob("*.onnx.tmp")), [])
 
     def test_export_cad_seg_models_dispatches_sam21_tiny_and_dinov2(self) -> None:
         sam21_paths = (

@@ -56,6 +56,12 @@ values. The native vision encoder then resizes RGB to its fixed 1008×1008 input
 masks return at the scene state's resolution. A changed depth shape can therefore change image
 resampling; detection invariance is not a general guarantee.
 
+Segmentation supports two TensorRT backends via `--segmentation-backend {auto,sam3,cad_sam21_tiny}`
+(`auto` selects `sam3` when staged and falls back to `cad_sam21_tiny`). The ungated `cad_sam21_tiny`
+backend replaces text-prompted SAM3 with class-agnostic SAM 2.1 Hiera-Tiny automatic mask generation
+matched against DINOv2 ViT-S/14 multi-view CAD templates, feeding the same downstream FoundationPose,
+optional CAD box-prompt refinement, and rerank stages.
+
 Both bracketed stages are **on by default**: refinement defaults to `replace_mid_nms06` and
 proposal selection to `soft_global_v1`, which is the configuration every measured value in
 `config/defaults.yaml` was tuned against. To measure the unrefined, unreranked path, disable them
@@ -127,8 +133,13 @@ pipeline/
       trt_build.py             shared ONNX fingerprinting, locking and TensorRT compilation
       trt.py                   CUDA buffer ownership, bindings and sequential execution
       sam3/trt_processor.py    NumPy tokenizer, vision/text engines and shared decoder preparation
+      cad_seg/                 ungated CAD-guided segmentation (SAM 2.1 Tiny + DINOv2 ViT-S/14)
+        templates.py             offline CAD multi-view rendering, DINOv2 encoding and disk cache
+        amg.py                   depth-aware grid prompt sampling, batched SAM 2.1 decoding and NMS
+        scoring.py               multi-cue semantic + geometric CAD proposal scoring
+        trt_processor.py         TensorRT processor matching the SAM3 prompt/refinement interface
       engine.py                one target: proposals -> poses -> refinement -> selection
-      detect.py                text-prompted proposals from SAM3
+      detect.py                segmentation backend dispatch (`auto`, `sam3`, `cad_sam21_tiny`)
       pose.py                  FoundationPose over a set of proposal masks
       refine.py                CAD box-prompt replacement of mid-quality proposals
       select.py                scoring and the rerank decision
@@ -157,8 +168,9 @@ pipeline/
 
   test/                      check_engine_depth_smoke.py runs a model: depth on one scene,
                              through the engine.
-  tools/                     standalone CLIs: engine building, install verification, the rerank
-                             sweep, and the BOP dataset adapters under bop_adapt/
+  tools/                     standalone CLIs: ONNX export (`export_sam3_to_onnx.py`,
+                             `export_cad_seg_to_onnx.py`), engine building, install verification,
+                             the rerank sweep, and the BOP dataset adapters under bop_adapt/
 ```
 
 Dependencies run one way, with no cycles:
@@ -246,6 +258,18 @@ graphs retain the empty/non-empty prompt branches without dynamic zero-length TR
 FP32 is the builder default, with TF32 allowed (unlike upstream PyTorch SAM3, which runs under BF16
 autocast). Export-time ONNX checking validates exported graphs, and `export_sam3_to_onnx.py --verify`
 checks numerical parity against PyTorch when `onnxruntime` is installed.
+
+The ungated `cad_sam21_tiny` backend exports three opset-17 graphs via
+`tools/export_cad_seg_to_onnx.py`: `sam21_tiny_image_encoder.onnx` (static 1024×1024),
+`sam21_tiny_mask_decoder.onnx` (dynamic prompt/point axes for both AMG grid batches and Pass 2
+box-prompt refinement), and `dinov2_vits14.onnx` (dynamic batch of L2-normalized CLS and patch
+tokens). Engines build on cache miss under `engine_cache/` with `--trt-precision` (default `fp16`).
+At runtime, `cad_seg/templates.py` renders multi-view CAD templates and caches descriptors in
+`<models_dir>/template_cache/` (configurable via `--cad-template-cache-dir` /
+`--no-cad-template-cache`, keyed on geometry, colors, descriptor fingerprint, and TRT precision);
+`cad_seg/amg.py` and `cad_seg/scoring.py` expose `--cad-grid-size`, `--cad-top-k`,
+`--cad-pred-iou-thresh`, `--cad-stability-thresh`, and opt-in `--cad-min-depth-m` /
+`--cad-max-depth-m` (kept separate from the stereo working volume).
 
 ### GPU buffer ownership and stage lifetime
 

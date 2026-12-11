@@ -65,11 +65,7 @@ def best_refined_candidate(
     rendered_mask: np.ndarray,
 ) -> dict[str, Any] | None:
     """Run one box-prompted SAM3 refinement and keep the best candidate mask."""
-    state = {
-        "original_height": base_text_state["original_height"],
-        "original_width": base_text_state["original_width"],
-        "backbone_out": base_text_state["backbone_out"],
-    }
+    state = dict(base_text_state)
     state = processor.add_geometric_prompt(
         box=xyxy_to_norm_cxcywh(render_box_xyxy, _image_size(image)),
         label=True,
