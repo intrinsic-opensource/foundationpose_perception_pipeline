@@ -17,6 +17,13 @@ SAM3_MODELS = {
     "decoder": "sam3_mask_decoder",
     "box_decoder": "sam3_box_decoder",
 }
+CAD_SEG_MODELS: dict[str, dict[str, str]] = {
+    "cad_sam21_tiny": {
+        "encoder": "sam21_tiny_image_encoder",
+        "decoder": "sam21_tiny_mask_decoder",
+        "descriptor": "dinov2_vits14",
+    },
+}
 
 
 @dataclass(frozen=True)

@@ -14,7 +14,10 @@ import numpy as np
 import tensorrt as trt
 from cuda.bindings import runtime as cudart
 
-from foundationpose_perception_pipeline.inference.trt_build import build_cached_engine
+from foundationpose_perception_pipeline.inference.trt_build import (
+    DEFAULT_PRECISION,
+    build_cached_engine,
+)
 
 DEFAULT_DEVICE_ID: int = 0
 MIN_ALLOCATION_BYTES: int = 1
@@ -79,10 +82,27 @@ class TRTEngine:
     """
 
     def __init__(
-        self, engine_path: Path | str, device_id: int = DEFAULT_DEVICE_ID, *,
+        self,
+        engine_path: Path | str,
+        device_id: int = DEFAULT_DEVICE_ID,
+        *,
         input_shapes: dict[str, tuple[int, ...]] | None = None,
+        profiles: dict[str, tuple[tuple[int, ...], ...]] | None = None,
+        precision: str = DEFAULT_PRECISION,
         models_dir: Path | str | None = None,
     ):
+        """Load a TensorRT plan or compile one from an ONNX source.
+
+        Args:
+            engine_path: Path to a precompiled ``.plan`` or an ``.onnx`` source.
+            device_id: CUDA device index used for engine compilation and execution.
+            input_shapes: Optional static input shapes ``{name: shape}`` for ONNX compilation.
+                Mutually exclusive with ``profiles``.
+            profiles: Optional dynamic optimization profiles ``{name: (min, opt, max)}`` for ONNX
+                compilation. Mutually exclusive with ``input_shapes``.
+            precision: TensorRT builder precision (``"fp32"``, ``"fp16"``, or ``"bf16"``).
+            models_dir: Optional models root directory whose ``engine_cache`` stores compiled plans.
+        """
         self.engine_path = Path(engine_path).expanduser().resolve()
         self._buffers: dict[str, tuple[int, int]] = {}
         self._generation = 0
@@ -96,7 +116,12 @@ class TRTEngine:
 
         if self.engine_path.suffix.lower() == ".onnx":
             self.engine_path = build_cached_engine(
-                self.engine_path, input_shapes=input_shapes, device_id=device_id, models_dir=models_dir
+                self.engine_path,
+                input_shapes=input_shapes,
+                profiles=profiles,
+                precision=precision,
+                device_id=device_id,
+                models_dir=models_dir,
             )
 
         if self.engine_path.exists() and self.engine_path.stat().st_size > 0:

@@ -91,7 +91,10 @@ inject_external_paths(REPO_ROOT, FOUNDATIONPOSE_ROOT_DEFAULT)
 
 from foundationpose_perception_pipeline.inference.config import InferenceConfig  # noqa: E402
 from foundationpose_perception_pipeline.inference.detect import (  # noqa: E402
+    add_segmentation_arguments,
     base_text_state_from_prompt_state,
+    create_segmentation_processor,
+    resolve_segmentation_backend,
 )
 from foundationpose_perception_pipeline.inference.pose import run_foundationpose_for_proposals  # noqa: E402
 from foundationpose_perception_pipeline.inference.refine import apply_sam3_refinement  # noqa: E402
@@ -106,9 +109,9 @@ from foundationpose_perception_pipeline.visualize import (  # noqa: E402
 )
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments for inference-only execution."""
-    settings = settings_from_argv()
+    settings = settings_from_argv(argv)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     add_config_argument(parser)
     parser.add_argument("--dataset", required=True)
@@ -195,14 +198,14 @@ def parse_args() -> argparse.Namespace:
     add_backend_arguments(parser)
     add_source_arguments(parser)
     parser.add_argument("--collected-root", type=Path, default=settings.dataset.collected_depth_root)
-    parser.add_argument("--sam3-models-dir", type=Path, default=None, help="Directory containing exported SAM3 engines and vocabulary.")
+    add_segmentation_arguments(parser)
     parser.add_argument(
         "--no-overlays",
         action="store_true",
         help="Skip diagnostic overlay images. They need no ground truth -- they draw proposals "
              "and keep/drop decisions -- but they are pure diagnostics and cost wall-clock.",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def main() -> None:
@@ -280,14 +283,52 @@ def run_inference(args: argparse.Namespace) -> Path:
         )
         setup.callback(pose_registry.close)
 
-        from foundationpose_perception_pipeline.inference.sam3.trt_processor import Sam3TrtProcessor
+        requested_backend = inference_config.detection.segmentation_backend
+        sam3_models_dir = getattr(args, "sam3_models_dir", None)
+        cad_models_dir = getattr(args, "cad_models_dir", None)
+        if requested_backend == "sam3":
+            segmentation_backend = "sam3"
+            seg_models_dir = sam3_models_dir if sam3_models_dir is not None else settings.models_dir
+        elif requested_backend == "auto":
+            sam3_dir = sam3_models_dir if sam3_models_dir is not None else settings.models_dir
+            cad_dir = cad_models_dir if cad_models_dir is not None else settings.models_dir
+            if sam3_dir == cad_dir:
+                segmentation_backend = resolve_segmentation_backend("auto", models_dir=sam3_dir)
+                seg_models_dir = sam3_dir
+            else:
+                try:
+                    resolved_sam3 = resolve_segmentation_backend("auto", models_dir=sam3_dir)
+                except FileNotFoundError:
+                    resolved_sam3 = None
+                if resolved_sam3 == "sam3":
+                    segmentation_backend = "sam3"
+                    seg_models_dir = sam3_dir
+                else:
+                    segmentation_backend = resolve_segmentation_backend("auto", models_dir=cad_dir)
+                    seg_models_dir = cad_dir
+        else:
+            segmentation_backend = resolve_segmentation_backend(requested_backend)
+            seg_models_dir = cad_models_dir if cad_models_dir is not None else settings.models_dir
+        print(f"segmentation backend: {segmentation_backend} ({seg_models_dir})", flush=True)
 
-        processor = Sam3TrtProcessor(
-            models_dir=args.sam3_models_dir if args.sam3_models_dir is not None else settings.models_dir,
-            resolution=args.resolution,
-            device=args.device,
-            confidence_threshold=args.confidence_threshold,
-        )
+        proc_kwargs: dict[str, Any] = {
+            "models_dir": seg_models_dir,
+            "resolution": args.resolution,
+            "device": args.device,
+            "confidence_threshold": args.confidence_threshold,
+            "precision": inference_config.detection.trt_precision,
+            "grid_size": inference_config.detection.cad_grid_size,
+            "top_k": inference_config.detection.cad_top_k,
+            "pred_iou_thresh": inference_config.detection.cad_pred_iou_thresh,
+            "stability_thresh": inference_config.detection.cad_stability_thresh,
+            "min_depth_m": inference_config.detection.cad_min_depth_m,
+            "max_depth_m": inference_config.detection.cad_max_depth_m,
+        }
+        if inference_config.detection.no_cad_template_cache:
+            proc_kwargs["template_cache_dir"] = None
+        elif inference_config.detection.cad_template_cache_dir is not None:
+            proc_kwargs["template_cache_dir"] = inference_config.detection.cad_template_cache_dir
+        processor = create_segmentation_processor(segmentation_backend, **proc_kwargs)
         setup.callback(processor.release)
         pose_estimator = PoseEstimator(
             processor=processor,
@@ -328,7 +369,12 @@ def run_inference(args: argparse.Namespace) -> Path:
             depth_h, depth_w = depth_m.shape
             depth_image_size = (depth_w, depth_h)
             pose_image_np = np.asarray(image.resize(depth_image_size, Image.Resampling.BILINEAR), dtype=np.uint8)
-            image_state = pose_estimator.begin_scene(image, depth_image_size)
+            image_state = pose_estimator.begin_scene(
+                image,
+                depth_image_size,
+                depth_m=depth_m.astype(np.float32),
+                camera_matrix=camera_matrix,
+            )
 
             specs = explicit_specs or object_specs_for_scene(
                 dataset_dir=dataset_dir,
@@ -344,7 +390,9 @@ def run_inference(args: argparse.Namespace) -> Path:
             scene_loop_started = time.perf_counter()
             for spec in specs:
                 target = _Target(dataset=args.dataset, scene_id=scene_id, im_id=0, obj_id=spec.obj_id)
-                raw_boxes, raw_scores, raw_masks, base_text_state = pose_estimator.propose(spec.prompt, image_state)
+                raw_boxes, raw_scores, raw_masks, base_text_state = pose_estimator.propose(
+                    spec.prompt, image_state, target=target
+                )
                 inference = pose_estimator.run_target(
                     config=inference_config,
                     target=target,
@@ -503,6 +551,29 @@ def run_inference(args: argparse.Namespace) -> Path:
                 "dataset": args.dataset,
                 "scenes": scene_ids,
                 "objects": [spec.object_key for spec in explicit_specs] if explicit_specs else "from scene_gt.json",
+                "segmentation_backend": segmentation_backend,
+                **(
+                    {
+                        "cad_grid_size": inference_config.detection.cad_grid_size,
+                        "cad_top_k": inference_config.detection.cad_top_k,
+                        "cad_pred_iou_thresh": inference_config.detection.cad_pred_iou_thresh,
+                        "cad_stability_thresh": inference_config.detection.cad_stability_thresh,
+                        "cad_min_depth_m": inference_config.detection.cad_min_depth_m,
+                        "cad_max_depth_m": inference_config.detection.cad_max_depth_m,
+                        "cad_template_cache_dir": (
+                            None
+                            if inference_config.detection.no_cad_template_cache
+                            else (
+                                str(inference_config.detection.cad_template_cache_dir)
+                                if inference_config.detection.cad_template_cache_dir is not None
+                                else str(Path(seg_models_dir) / "template_cache")
+                            )
+                        ),
+                        "trt_precision": inference_config.detection.trt_precision,
+                    }
+                    if segmentation_backend != "sam3"
+                    else {}
+                ),
                 "sam3_refinement_policy": args.sam3_refinement_policy,
                 "proposal_selection_policy": args.proposal_selection_policy,
                 "rerank_cutoff": args.rerank_cutoff,
