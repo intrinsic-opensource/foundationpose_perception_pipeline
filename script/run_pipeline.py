@@ -71,6 +71,7 @@ from foundationpose_perception_pipeline.inference.depth import (
     add_backend_arguments,
     depth_backend_choices,
 )
+from foundationpose_perception_pipeline.inference.detect import add_segmentation_arguments
 from foundationpose_perception_pipeline.inference.source import (
     add_source_arguments,
     depth_source_choices,
@@ -89,14 +90,14 @@ REPO_ROOT = PIPELINE_ROOT.parent
 inject_external_paths(REPO_ROOT, FOUNDATIONPOSE_ROOT_DEFAULT)
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments for the SAM3, depth, and FoundationPose pipeline.
 
     The dataset profile is read first, from `--config`, because it supplies this parser's own
     path and threshold defaults -- so `--help` shows the values a bare run would actually use,
     and a profile's `overrides:` block reaches the CLI.
     """
-    settings = settings_from_argv()
+    settings = settings_from_argv(argv)
     parser = argparse.ArgumentParser(description=__doc__)
     add_config_argument(parser)
     parser.add_argument("--dataset-root", type=Path, default=settings.dataset.root)
@@ -353,11 +354,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--fp-prepare-batch", type=int, default=64)
     parser.add_argument("--fp-n-hypotheses", type=int, default=64)
     parser.add_argument("--fp-n-refine", type=int, default=3)
-    parser.add_argument("--sam3-models-dir", type=Path, default=None, help="Directory containing exported SAM3 engines and vocabulary.")
+    add_segmentation_arguments(parser)
     parser.add_argument("--overwrite-depth", action="store_true")
     parser.add_argument("--overwrite-results", action="store_true")
     parser.add_argument("--max-scenes", type=int, default=None)
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def main() -> None:

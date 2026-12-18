@@ -174,10 +174,14 @@ Apache-2.0 license. Code and weights are licensed separately for every one of th
 |---|---|---|
 | FoundationPose Inference Library | Apache-2.0, public on [GitHub](https://github.com/nvidia-isaac/foundation-pose-inference-library) | separate Hugging Face artifact — the [model page](https://huggingface.co/nvidia/foundationpose)'s terms, not Apache-2.0 |
 | SAM3 | `LicenseRef-Meta-SAM` (Meta's SAM License, not OSI-approved) | same license; the checkpoint is gated — request access at <https://huggingface.co/facebook/sam3> |
+| Meta SAM 2.1 (`facebookresearch/sam2`) | Apache-2.0, public on [GitHub](https://github.com/facebookresearch/sam2) (Copyright Meta Platforms, Inc. and affiliates) | Apache-2.0, ungated `sam2.1_hiera_tiny.pt` (<https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_tiny.pt>) |
+| Meta DINOv2 (`facebookresearch/dinov2`) | Apache-2.0, public on [GitHub](https://github.com/facebookresearch/dinov2) (Copyright Meta Platforms, Inc. and affiliates) | Apache-2.0, ungated `facebook/dinov2-small` on [Hugging Face](https://huggingface.co/facebook/dinov2-small) |
 | FoundationStereo (TAO `deployable_*`) | executed as a TensorRT engine; no source is imported | separate Hugging Face artifact — the [model page](https://huggingface.co/nvidia/c-foundationstereo-s)'s terms |
 
-No upstream SAM3 source code is copied or vendored in this repository: `tools/export_sam3_to_onnx.py`
-invokes the user's separately installed `sam3` checkout with scoped zero-length tracing wrappers.
+No upstream SAM3, SAM 2.1, or DINOv2 source code is copied or vendored in this repository:
+`tools/export_sam3_to_onnx.py` invokes the user's separately installed `sam3` checkout with scoped
+zero-length tracing wrappers, and `tools/export_cad_seg_to_onnx.py` exports separately obtained
+SAM 2.1 and DINOv2 checkpoints into ONNX graphs.
 Runtime uses the exported ONNX graphs (or compiled TensorRT plans) and the copied BPE vocabulary
 (`bpe_simple_vocab_16e6.txt.gz`), none of which are redistributed in this repository.
 Exporting or compiling model artifacts does not replace their upstream terms — this repository's

@@ -28,21 +28,45 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from pathlib import Path
 
 
 @dataclass(frozen=True)
 class DetectionConfig:
-    """SAM3 proposal generation."""
+    """Segmentation proposal generation (SAM3 or CAD-guided)."""
 
     confidence_threshold: float
     resolution: int = 1008
+    segmentation_backend: str = "auto"
+    cad_grid_size: int = 24
+    cad_top_k: int = 16
+    cad_pred_iou_thresh: float = 0.6
+    cad_stability_thresh: float = 0.65
+    cad_min_depth_m: float | None = None
+    cad_max_depth_m: float | None = None
+    cad_template_cache_dir: Path | None = None
+    no_cad_template_cache: bool = False
+    trt_precision: str = "fp16"
 
     @classmethod
     def from_args(cls, args: argparse.Namespace) -> DetectionConfig:
         """Build from a parsed CLI namespace."""
+        raw_min_depth = getattr(args, "cad_min_depth_m", None)
+        raw_max_depth = getattr(args, "cad_max_depth_m", None)
+        raw_cache_dir = getattr(args, "cad_template_cache_dir", None)
         return cls(
             confidence_threshold=float(args.confidence_threshold),
             resolution=int(getattr(args, "resolution", 1008)),
+            segmentation_backend=str(getattr(args, "segmentation_backend", "auto")),
+            cad_grid_size=int(getattr(args, "cad_grid_size", 24)),
+            cad_top_k=int(getattr(args, "cad_top_k", 16)),
+            cad_pred_iou_thresh=float(getattr(args, "cad_pred_iou_thresh", 0.6)),
+            cad_stability_thresh=float(getattr(args, "cad_stability_thresh", 0.65)),
+            cad_min_depth_m=None if raw_min_depth is None else float(raw_min_depth),
+            cad_max_depth_m=None if raw_max_depth is None else float(raw_max_depth),
+            cad_template_cache_dir=None if raw_cache_dir is None else Path(raw_cache_dir),
+            no_cad_template_cache=bool(getattr(args, "no_cad_template_cache", False)),
+            trt_precision=str(getattr(args, "trt_precision", "fp16")),
         )
 
 

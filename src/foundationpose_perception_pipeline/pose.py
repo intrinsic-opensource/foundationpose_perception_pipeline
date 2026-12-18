@@ -49,13 +49,17 @@ class PoseRenderer:
         self.models_subdir = models_subdir
         self.mesh_cache: dict[tuple[str, int], tuple[np.ndarray, np.ndarray]] = {}
 
+    def mesh_path(self, dataset: str, obj_id: int) -> Path:
+        """Return the CAD mesh path for one dataset/object pair."""
+        return self.dataset_root / dataset / self.models_subdir / f"obj_{obj_id:06d}.ply"
+
     def mesh(self, dataset: str, obj_id: int) -> tuple[np.ndarray, np.ndarray]:
         """Load and cache the render mesh for one dataset/object pair."""
         from foundationpose_perception_pipeline.geometry import read_binary_little_endian_ply
 
         key = (dataset, obj_id)
         if key not in self.mesh_cache:
-            path = self.dataset_root / dataset / self.models_subdir / f"obj_{obj_id:06d}.ply"
+            path = self.mesh_path(dataset, obj_id)
             self.mesh_cache[key] = read_binary_little_endian_ply(path)
         return self.mesh_cache[key]
 
