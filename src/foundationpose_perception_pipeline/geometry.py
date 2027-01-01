@@ -28,6 +28,9 @@ from typing import Any
 import cv2
 import numpy as np
 
+IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+
 TYPE_MAP = {
     "char": ("i1", 1, "b"),
     "uchar": ("u1", 1, "B"),
@@ -144,9 +147,120 @@ def render_mask(
     return mask.astype(bool)
 
 
+def bbox_from_mask_or_none(mask: np.ndarray) -> np.ndarray | None:
+    """Return tight ``[x0, y0, x1, y1]`` (exclusive max) for a 2D boolean mask, or ``None`` if empty."""
+    ys = np.flatnonzero(mask.any(axis=1))
+    if ys.size == 0:
+        return None
+    xs = np.flatnonzero(mask.any(axis=0))
+    return np.array([xs[0], ys[0], xs[-1] + 1, ys[-1] + 1], dtype=np.float64)
+
+
 def bbox_from_mask(mask: np.ndarray) -> np.ndarray:
-    ys, xs = np.where(mask)
-    return np.array([xs.min(), ys.min(), xs.max() + 1, ys.max() + 1], dtype=np.float64)
+    bbox = bbox_from_mask_or_none(mask)
+    if bbox is None:
+        raise ValueError("Cannot compute bounding box of an empty mask")
+    return bbox
+
+
+def ensure_rgb_uint8(image: Any) -> np.ndarray:
+    """Convert a PIL Image or NumPy array (grayscale, RGB, RGBA, float/uint8) to contiguous uint8 RGB."""
+    if hasattr(image, "convert"):
+        rgb = np.asarray(image.convert("RGB"), dtype=np.uint8)
+    else:
+        arr = np.asarray(image)
+        if arr.ndim == 2:
+            arr = np.repeat(arr[:, :, None], 3, axis=2)
+        elif arr.ndim == 3 and arr.shape[2] == 1:
+            arr = np.repeat(arr, 3, axis=2)
+        elif arr.ndim == 3 and arr.shape[2] == 4:
+            arr = arr[:, :, :3]
+        elif arr.ndim != 3 or arr.shape[2] != 3:
+            raise ValueError(f"Expected 2D grayscale or (H, W, 3/4) RGB image, got shape {arr.shape}")
+
+        if arr.dtype == np.uint8:
+            rgb = arr
+        else:
+            rgb_f = arr.astype(np.float32, copy=False)
+            finite_mask = np.isfinite(rgb_f)
+            scale = (255.0 if float(rgb_f[finite_mask].max()) <= 1.0 else 1.0) if np.any(finite_mask) else 1.0
+            if not np.all(finite_mask):
+                pos_fill = 1.0 if scale == 255.0 else 255.0
+                rgb_f = np.nan_to_num(rgb_f, nan=0.0, posinf=pos_fill, neginf=0.0)
+            rgb = np.clip(np.rint(rgb_f * scale), 0.0, 255.0).astype(np.uint8)
+
+    if rgb.ndim != 3 or rgb.shape[2] != 3 or rgb.shape[0] <= 0 or rgb.shape[1] <= 0:
+        raise ValueError(f"Expected non-empty (H, W, 3) RGB image, got shape {rgb.shape}")
+    return np.ascontiguousarray(rgb, dtype=np.uint8)
+
+
+def l2_normalize(arr: np.ndarray, *, axis: int = -1, eps: float = 1e-6) -> np.ndarray:
+    """Return a float32 L2-normalized array along ``axis`` without dividing by zero."""
+    out = np.asarray(arr, dtype=np.float32)
+    norms = np.linalg.norm(out, axis=axis, keepdims=True)
+    return (out / np.maximum(norms, eps)).astype(np.float32, copy=False)
+
+
+def normalize_rgb(
+    image: np.ndarray,
+    *,
+    mean: np.ndarray | float = IMAGENET_MEAN,
+    std: np.ndarray | float = IMAGENET_STD,
+) -> np.ndarray:
+    """Scale an ``(H, W, 3)`` RGB image from ``[0, 255]`` to ``[0, 1]`` and normalize."""
+    return (np.asarray(image, dtype=np.float32) / 255.0 - mean) / std
+
+
+def to_nchw_float32(
+    image: np.ndarray,
+    *,
+    mean: np.ndarray | float = IMAGENET_MEAN,
+    std: np.ndarray | float = IMAGENET_STD,
+    add_batch: bool = True,
+) -> np.ndarray:
+    """Scale an ``(H, W, 3)`` RGB image to ``[0, 1]``, normalize, and convert to contiguous float32 ``(N)CHW``."""
+    chw = np.transpose(normalize_rgb(image, mean=mean, std=std), (2, 0, 1))
+    return np.ascontiguousarray(chw[None, ...] if add_batch else chw, dtype=np.float32)
+
+
+def imagenet_normalize_chw(image: np.ndarray, *, add_batch: bool = True) -> np.ndarray:
+    """ImageNet-normalize an ``(H, W, 3)`` RGB image to contiguous float32 ``CHW`` or ``NCHW``."""
+    return to_nchw_float32(image, mean=IMAGENET_MEAN, std=IMAGENET_STD, add_batch=add_batch)
+
+
+def norm_cxcywh_to_xyxy(
+    boxes: np.ndarray,
+    width: float = 1.0,
+    height: float = 1.0,
+    *,
+    clip: bool = False,
+) -> np.ndarray:
+    """Convert normalized ``[cx, cy, w, h]`` box(es) to ``[x0, y0, x1, y1]`` scaled by ``(width, height)``."""
+    arr = np.asarray(boxes, dtype=np.float32)
+    half_w = arr[..., 2] * 0.5
+    half_h = arr[..., 3] * 0.5
+    x0 = (arr[..., 0] - half_w) * width
+    y0 = (arr[..., 1] - half_h) * height
+    x1 = (arr[..., 0] + half_w) * width
+    y1 = (arr[..., 1] + half_h) * height
+    if clip:
+        x0 = np.clip(x0, 0.0, float(width))
+        y0 = np.clip(y0, 0.0, float(height))
+        x1 = np.clip(x1, 0.0, float(width))
+        y1 = np.clip(y1, 0.0, float(height))
+    return np.stack([x0, y0, x1, y1], axis=-1).astype(np.float32)
+
+
+def roi_subsample_step(height: int, width: int, max_side: int = 256) -> int:
+    """Return an integer stride keeping ``max(height, width)`` at or below ``max_side``."""
+    return max(1, math.ceil(max(height, width) / float(max_side)))
+
+
+def min_area_rect_extents(pts_xy: np.ndarray, *, pad: float = 0.0) -> tuple[float, float]:
+    """Return sorted ``(short, long)`` side lengths of ``cv2.minAreaRect(pts_xy)`` plus ``pad``."""
+    (_, (rw, rh), _) = cv2.minAreaRect(np.asarray(pts_xy, dtype=np.float32))
+    a, b = float(rw) + pad, float(rh) + pad
+    return (a, b) if a <= b else (b, a)
 
 
 def box_iou(first: np.ndarray, second: np.ndarray) -> float:

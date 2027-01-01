@@ -8,21 +8,33 @@ GPU dependencies are imported only when a build or cache lookup is requested.
 
 from __future__ import annotations
 
-import errno
 import hashlib
 import io
 import json
+import logging
 import os
-from contextlib import suppress
+import warnings
+from collections.abc import Callable
+from contextlib import ExitStack, suppress
 from pathlib import Path
+from typing import Any
 
-from foundationpose_perception_pipeline.inference.models import ModelPaths
+from foundationpose_perception_pipeline.inference.models import ModelPaths, TrtPrecision
+from foundationpose_perception_pipeline.io.files import (
+    CHUNK_SIZE_BYTES as CHUNK_SIZE_BYTES,
+)
+from foundationpose_perception_pipeline.io.files import (
+    READ_ONLY_ERRNOS,
+    advisory_lock,
+    atomic_write_path,
+    non_empty_file,
+    update_hash_from_file,
+)
 
 BYTES_PER_MIB: int = 1 << 20
-CHUNK_SIZE_BYTES: int = BYTES_PER_MIB
 FINGERPRINT_LENGTH: int = 20
-DEFAULT_PRECISION: str = "fp32"
-SUPPORTED_PRECISIONS: tuple[str, ...] = ("fp32", "fp16", "bf16")
+DEFAULT_PRECISION: str = TrtPrecision.FP32.value
+SUPPORTED_PRECISIONS: tuple[str, ...] = tuple(p.value for p in TrtPrecision)
 DEFAULT_DEVICE_ID: int = 0
 _ONNX_DATA_LOCATION_EXTERNAL: int = 1
 _VC_PLUGIN_NAME: str = "libnvinfer_vc_plugin"
@@ -46,7 +58,8 @@ def _environment(device_id: int) -> tuple[str, str]:
 
 
 def _key_spec(
-    profiles: Profiles, precision: str, device_id: int, tf32: bool = True, workspace_mb: int | None = None
+    profiles: Profiles, precision: str, device_id: int, tf32: bool = True, workspace_mb: int | None = None,
+    *, optimization_level: int | None = None, schema: str | None = None,
 ) -> dict:
     """The cache key: what makes two plans mutually unusable, and is free to compute.
 
@@ -62,10 +75,15 @@ def _key_spec(
     if precision not in SUPPORTED_PRECISIONS:
         raise ValueError(f"Unsupported TensorRT precision: {precision}")
     tensorrt_version, gpu = _environment(device_id)
-    return {
+    key: dict[str, Any] = {
         "profiles": profiles, "tensorrt": tensorrt_version, "gpu": gpu,
         "precision": precision, "tf32": tf32, "workspace_mb": workspace_mb,
     }
+    if optimization_level is not None:
+        key["optimization_level"] = int(optimization_level)
+    if schema is not None:
+        key["schema"] = str(schema)
+    return key
 
 
 def _read_varint(stream: io.BufferedReader, limit: int) -> int | None:
@@ -272,7 +290,6 @@ def _source_files(source: Path) -> list[tuple[str, Path]]:
 
 _FileStatEntry = dict[str, int | str]
 _FileIdentity = tuple[tuple[str, int, int, int, int, int], ...]
-_READ_ONLY_ERRNOS = frozenset({errno.EACCES, errno.EPERM, errno.EROFS})
 
 
 def _snapshot_files(files: list[tuple[str, Path]]) -> tuple[list[_FileStatEntry], _FileIdentity]:
@@ -292,9 +309,7 @@ def _digest_files_with_legacy(
     """Compute the canonical digest and (optionally) the pre-`source_files` raw concat digest in one pass."""
     digest = hashlib.sha256()
     if len(files) == 1:
-        with files[0][1].open("rb") as handle:
-            for chunk in iter(lambda: handle.read(CHUNK_SIZE_BYTES), b""):
-                digest.update(chunk)
+        update_hash_from_file(digest, files[0][1])
         return digest.hexdigest(), None
 
     want_legacy = (
@@ -311,11 +326,7 @@ def _digest_files_with_legacy(
         digest.update(header)
         stat = file_path.stat()
         digest.update(stat.st_size.to_bytes(8, "big"))
-        with file_path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(CHUNK_SIZE_BYTES), b""):
-                digest.update(chunk)
-                if legacy is not None:
-                    legacy.update(chunk)
+        update_hash_from_file(digest, file_path, legacy=legacy)
     return digest.hexdigest(), (legacy.hexdigest() if legacy is not None else None)
 
 
@@ -336,8 +347,6 @@ def _refresh_sidecar_stats(
     model_sha256: str | None = None,
 ) -> None:
     """Persist pre-captured stat metadata atomically after a verified digest match (best-effort)."""
-    import tempfile
-
     source_entry = next((entry for entry in entries if entry["path"] == source_name), None)
     if source_entry is None:
         return
@@ -349,17 +358,8 @@ def _refresh_sidecar_stats(
         source_files=entries,
     )
     payload = json.dumps(updated, indent=2)
-    temporary: str | None = None
-    try:
-        with suppress(OSError):
-            fd, temporary = tempfile.mkstemp(dir=sidecar.parent, suffix=".plan.json.tmp")
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(payload)
-            os.replace(temporary, sidecar)
-            temporary = None
-    finally:
-        if temporary is not None:
-            Path(temporary).unlink(missing_ok=True)
+    with suppress(OSError), atomic_write_path(sidecar, suffix=".plan.json.tmp") as temporary:
+        temporary.write_text(payload, encoding="utf-8")
 
 
 def _sidecar(source: Path, key: dict, precision: str, tf32: bool, workspace_mb: int | None) -> dict:
@@ -400,7 +400,10 @@ def _recorded_stats_match(source: Path, recorded_files: object) -> bool:
     """Fast-path stat check over every file recorded at build time without re-parsing the ONNX."""
     if not isinstance(recorded_files, list) or not recorded_files:
         return False
-    resolved_source = source.resolve()
+    try:
+        resolved_source = source.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
     base = resolved_source.parent
     saw_source = False
     for entry in recorded_files:
@@ -409,7 +412,10 @@ def _recorded_stats_match(source: Path, recorded_files: object) -> bool:
         rel = entry.get("path")
         if not isinstance(rel, str):
             return False
-        candidate = (base / rel).resolve()
+        try:
+            candidate = (base / rel).resolve()
+        except (OSError, RuntimeError, ValueError):
+            return False
         if not candidate.is_relative_to(base):
             return False
         try:
@@ -427,8 +433,71 @@ def _recorded_stats_match(source: Path, recorded_files: object) -> bool:
     return not (conventional.is_file() and conventional.name not in recorded_names)
 
 
+def read_sidecar(plan_path: Path | None) -> dict[str, Any] | None:
+    """Read and parse the ``.plan.json`` sidecar adjacent to ``plan_path``, or return ``None``."""
+    if plan_path is None:
+        return None
+    sidecar = plan_path.with_suffix(".plan.json")
+    try:
+        recorded = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return recorded if isinstance(recorded, dict) else None
+
+
+def source_model_digest(source_path: Path | str, engine_path: Path | None = None) -> str:
+    """Return a stable digest for ``source_path``, reusing a stat-verified ``.plan.json`` sidecar when available.
+
+    Falls back to hashing the ONNX graph plus external weights for ``.onnx`` sources, file
+    ``(name, size, mtime_ns)`` for hand-supplied ``.plan`` files, or a ``missing:<name>`` token.
+    """
+    resolved = Path(source_path).expanduser().resolve()
+    recorded = read_sidecar(engine_path)
+    is_onnx = resolved.suffix.lower() == ".onnx"
+    if not resolved.is_file():
+        return f"missing:{resolved.name}"
+    if is_onnx:
+        if recorded is not None:
+            digest = recorded.get("model_sha256")
+            if isinstance(digest, str) and digest and _recorded_stats_match(resolved, recorded.get("source_files")):
+                return digest
+        files = _source_files(resolved)
+        return _digest_files(files) if all(p.is_file() for _, p in files) else f"missing:{resolved.name}"
+    st = resolved.stat()
+    if recorded is not None and engine_path is not None:
+        try:
+            same_engine = engine_path.expanduser().resolve() == resolved
+        except (OSError, RuntimeError, ValueError):
+            same_engine = False
+        digest = recorded.get("model_sha256")
+        if (
+            same_engine
+            and isinstance(digest, str)
+            and digest
+            and recorded.get("plan_size") == st.st_size
+            and recorded.get("plan_mtime_ns") == st.st_mtime_ns
+        ):
+            return digest
+    return f"stat:{resolved.name}:{st.st_size}:{st.st_mtime_ns}"
+
+
+def _check_option_fields(destination: Path, recorded: dict[str, Any], expected: tuple[tuple[str, Any], ...]) -> None:
+    for field, wanted in expected:
+        if field in recorded and recorded[field] != wanted:
+            raise RuntimeError(
+                f"{destination.name} was built with {field}={recorded[field]!r} but "
+                f"{wanted!r} was requested. Delete the plan and rebuild, or pass force=True."
+            )
+
+
 def _check_reusable(
-    destination: Path, source: Path, precision: str, tf32: bool, workspace_mb: int | None
+    destination: Path,
+    source: Path,
+    precision: str,
+    tf32: bool,
+    workspace_mb: int | None,
+    *,
+    allow_refresh: bool = True,
 ) -> bool:
     """Decide whether the cached plan at `destination` may be served for this request.
 
@@ -447,24 +516,16 @@ def _check_reusable(
     when those disagree (or when upgrading an older sidecar that lacks `source_files`). A digest
     mismatch logs a warning and returns False so the stale plan is rebuilt automatically.
     """
-    import logging
-
     log = logging.getLogger(__name__)
     sidecar = destination.with_suffix(".plan.json")
-    try:
-        recorded = json.loads(sidecar.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        recorded = None
-    if not isinstance(recorded, dict) or "model_sha256" not in recorded:
+    recorded = read_sidecar(destination)
+    if recorded is None or "model_sha256" not in recorded:
         log.warning("%s has no valid sidecar (interrupted build?); rebuilding it", destination.name)
         return False
 
-    for field, wanted in (("precision", precision), ("tf32", tf32), ("workspace_mb", workspace_mb)):
-        if field in recorded and recorded[field] != wanted:
-            raise RuntimeError(
-                f"{destination.name} was built with {field}={recorded[field]!r} but "
-                f"{wanted!r} was requested. Delete the plan and rebuild, or pass force=True."
-            )
+    _check_option_fields(
+        destination, recorded, (("precision", precision), ("tf32", tf32), ("workspace_mb", workspace_mb))
+    )
 
     if not _recorded_stats_match(source, recorded.get("source_files")):
         files = _source_files(source)
@@ -484,24 +545,29 @@ def _check_reusable(
                 source.name,
             )
             return False
-        try:
-            _, after_ident = _snapshot_files(files)
-        except OSError:
-            after_ident = None
-        if after_ident == before_ident:
-            _refresh_sidecar_stats(
-                sidecar, recorded, source.name, before_entries, model_sha256=new_digest
-            )
-            log.debug("%s touched or legacy sidecar verified; refreshed stats for %s", source.name, destination.name)
-        else:
-            log.debug("%s changed during digest verification; skipping sidecar refresh for %s", source.name, destination.name)
+        if allow_refresh:
+            try:
+                _, after_ident = _snapshot_files(files)
+            except OSError:
+                after_ident = None
+            if after_ident == before_ident:
+                _refresh_sidecar_stats(
+                    sidecar, recorded, source.name, before_entries, model_sha256=new_digest
+                )
+                log.debug("%s touched or legacy sidecar verified; refreshed stats for %s", source.name, destination.name)
+            else:
+                log.debug("%s changed during digest verification; skipping sidecar refresh for %s", source.name, destination.name)
     return True
 
 
-def _destination(source: Path, key: dict, models_dir: Path | str | None) -> Path:
+def _cache_plan_path(stem: str, key: dict[str, Any], models_dir: Path | str | None) -> Path:
     fingerprint = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:FINGERPRINT_LENGTH]
     directory = ModelPaths.configured(models_dir).engine_cache
-    return directory / f"{source.stem}__{fingerprint}.plan"
+    return directory / f"{stem}__{fingerprint}.plan"
+
+
+def _destination(source: Path, key: dict, models_dir: Path | str | None) -> Path:
+    return _cache_plan_path(source.stem, key, models_dir)
 
 
 def engine_path_for_model(
@@ -513,110 +579,205 @@ def engine_path_for_model(
     return _destination(source, _key_spec(profiles or {}, precision, device_id, tf32, workspace_mb), models_dir)
 
 
+def _build_serialized_network(
+    label: str,
+    populate_fn: Callable[[Any, Any, Any], None],
+    *,
+    profiles: Profiles,
+    precision: str,
+    tf32: bool,
+    workspace_mb: int | None,
+    optimization_level: int | None = None,
+) -> Any:
+    import tensorrt as trt
+
+    if workspace_mb is not None and workspace_mb <= 0:
+        raise ValueError("workspace_mb must be positive")
+    logger = trt.Logger(trt.Logger.WARNING)
+    trt.init_libnvinfer_plugins(logger, "")
+    builder = trt.Builder(logger)
+    network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH))
+    populate_fn(network, trt, logger)
+
+    config = builder.create_builder_config()
+    if precision != TrtPrecision.FP32:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            config.set_flag(trt.BuilderFlag.FP16 if precision == TrtPrecision.FP16 else trt.BuilderFlag.BF16)
+    if not tf32:
+        config.clear_flag(trt.BuilderFlag.TF32)
+    if workspace_mb is not None:
+        config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace_mb * BYTES_PER_MIB)
+    if optimization_level is not None:
+        config.builder_optimization_level = int(optimization_level)
+
+    profile = builder.create_optimization_profile()
+    has_dynamic = False
+    for index in range(network.num_inputs):
+        tensor = network.get_input(index)
+        shapes = profiles.get(tensor.name)
+        if any(dim < 0 for dim in tensor.shape):
+            if shapes is None:
+                raise ValueError(f"A concrete profile is required for {tensor.name} in {label}")
+            profile.set_shape(tensor.name, *shapes)
+            has_dynamic = True
+        elif shapes is not None and any(tuple(shape) != tuple(tensor.shape) for shape in shapes):
+            raise ValueError(f"Profile for {tensor.name} disagrees with fixed ONNX shape {tensor.shape}")
+    if has_dynamic and config.add_optimization_profile(profile) < 0:
+        raise ValueError(f"TensorRT rejected optimization profile for {label}")
+    serialized = builder.build_serialized_network(network, config)
+    if serialized is None:
+        raise RuntimeError(f"TensorRT failed to build {label}")
+    return serialized
+
+
+def _publish_plan(destination: Path, serialized: Any, metadata: dict[str, Any]) -> None:
+    """Publish ``destination`` and its ``.plan.json`` sidecar atomically.
+
+    The sidecar is the plan's proof of completion, so it goes last: drop the old one, swap the
+    plan in atomically, then publish the new sidecar atomically.
+    """
+    sidecar = destination.with_suffix(".plan.json")
+    payload = json.dumps(metadata, indent=2)
+    with (
+        atomic_write_path(destination, suffix=".plan.tmp", replace=False) as tmp_plan,
+        atomic_write_path(sidecar, suffix=".plan.json.tmp", replace=False) as tmp_sidecar,
+    ):
+        with tmp_plan.open("wb") as handle:
+            handle.write(serialized)
+        tmp_sidecar.write_text(payload, encoding="utf-8")
+        sidecar.unlink(missing_ok=True)
+        os.replace(tmp_plan, destination)
+        os.replace(tmp_sidecar, sidecar)
+
+
+def _build_or_reuse_cached(
+    destination: Path,
+    *,
+    can_reuse: Callable[[bool], bool],
+    build_fn: Callable[[], Any],
+    make_sidecar: Callable[[], dict[str, Any]],
+    allow_memory_fallback: bool = False,
+) -> Path | bytes:
+    log = logging.getLogger(__name__)
+    lock_path = destination.with_suffix(".lock")
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(advisory_lock(lock_path))
+        except OSError as exc:
+            is_readonly = isinstance(exc, PermissionError) or exc.errno in READ_ONLY_ERRNOS
+            if is_readonly and can_reuse(False):
+                return destination
+            if allow_memory_fallback:
+                log_fn = log.debug if is_readonly else log.warning
+                log_fn("TensorRT cache lock %s unavailable (%s); building in-memory", lock_path, exc)
+                return bytes(build_fn())
+            raise
+        if can_reuse(True):
+            return destination
+        serialized = build_fn()
+        try:
+            _publish_plan(destination, serialized, make_sidecar())
+        except OSError as exc:
+            if allow_memory_fallback:
+                is_readonly = isinstance(exc, PermissionError) or exc.errno in READ_ONLY_ERRNOS
+                log_fn = log.debug if is_readonly else log.warning
+                log_fn("Could not persist TensorRT plan to %s (%s); using in-memory engine", destination, exc)
+                return bytes(serialized)
+            raise
+        return destination
+
+
+def _parse_onnx_into_network(source: Path, network: Any, trt: Any, logger: Any) -> None:
+    parser = trt.OnnxParser(network, logger)
+    if not parser.parse_from_file(str(source)):
+        errors = "\n".join(str(parser.get_error(i)) for i in range(parser.num_errors))
+        hint = ""
+        if _VC_PLUGIN_NAME in errors:
+            hint = (
+                f"\n\nHint: {source.name} uses an op (such as `ai.onnx::RoiAlign` in "
+                "`sam3_box_decoder.onnx`) whose TensorRT parser plugin lives in "
+                f"`libnvinfer_vc_plugin.so.10`, which `tensorrt-cu13-libs` does not bundle. "
+                f"It ships in the declared `tensorrt-lean-cu13-libs=={trt.__version__}` "
+                "dependency; re-run `uv sync --inexact` so the venv matches uv.lock "
+                "(see README.md §2.5)."
+            )
+        raise RuntimeError(f"Cannot parse {source}:\n{errors}{hint}")
+
+
 def build_cached_engine(
     onnx_path: Path | str, *, input_shapes: dict[str, Shape] | None = None,
     profiles: Profiles | None = None, precision: str = DEFAULT_PRECISION, tf32: bool = True,
     workspace_mb: int | None = None, device_id: int = DEFAULT_DEVICE_ID, models_dir: Path | str | None = None, force: bool = False,
 ) -> Path:
     """Build a fingerprinted plan, or reuse it. Explicit input_shapes build static profiles."""
-    import fcntl
-    import logging
-    import tempfile
-
-    import tensorrt as trt
-
     if profiles is not None and input_shapes is not None:
         raise ValueError("Specify profiles or input_shapes, not both")
-    profiles = profiles or {name: (shape, shape, shape) for name, shape in (input_shapes or {}).items()}
+    resolved_profiles = profiles or {name: (shape, shape, shape) for name, shape in (input_shapes or {}).items()}
     source = Path(onnx_path).expanduser().resolve()
-    key = _key_spec(profiles, precision, device_id, tf32, workspace_mb)
+    key = _key_spec(resolved_profiles, precision, device_id, tf32, workspace_mb)
     destination = _destination(source, key, models_dir)
-    def _can_reuse() -> bool:
-        return bool(
-            not force
-            and destination.is_file()
-            and destination.stat().st_size
-            and _check_reusable(destination, source, precision, tf32, workspace_mb)
+
+    def _build() -> Any:
+        logging.getLogger(__name__).info("Building TensorRT engine %s from %s", destination, source)
+        return _build_serialized_network(
+            str(source), lambda net, trt, log: _parse_onnx_into_network(source, net, trt, log),
+            profiles=resolved_profiles, precision=precision, tf32=tf32, workspace_mb=workspace_mb,
         )
 
-    if not destination.parent.is_dir():
-        destination.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        lock_handle = destination.with_suffix(".lock").open("a")
-    except OSError as exc:
-        if (isinstance(exc, PermissionError) or exc.errno in _READ_ONLY_ERRNOS) and _can_reuse():
-            return destination
-        raise
-    with lock_handle as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if _can_reuse():
-            return destination
-        logging.getLogger(__name__).info("Building TensorRT engine %s from %s", destination, source)
-        logger = trt.Logger(trt.Logger.WARNING)
-        trt.init_libnvinfer_plugins(logger, "")
-        builder = trt.Builder(logger)
-        network = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH))
-        parser = trt.OnnxParser(network, logger)
-        if not parser.parse_from_file(str(source)):
-            errors = "\n".join(str(parser.get_error(i)) for i in range(parser.num_errors))
-            hint = ""
-            if _VC_PLUGIN_NAME in errors:
-                hint = (
-                    f"\n\nHint: {source.name} uses an op (such as `ai.onnx::RoiAlign` in "
-                    "`sam3_box_decoder.onnx`) whose TensorRT parser plugin lives in "
-                    f"`libnvinfer_vc_plugin.so.10`, which `tensorrt-cu13-libs` does not bundle. "
-                    f"It ships in the declared `tensorrt-lean-cu13-libs=={trt.__version__}` "
-                    "dependency; re-run `uv sync --inexact` so the venv matches uv.lock "
-                    "(see README.md §2.5)."
-                )
-            raise RuntimeError(f"Cannot parse {source}:\n{errors}{hint}")
-        config = builder.create_builder_config()
-        if precision != "fp32":
-            config.set_flag(trt.BuilderFlag.FP16 if precision == "fp16" else trt.BuilderFlag.BF16)
-        if not tf32:
-            config.clear_flag(trt.BuilderFlag.TF32)
-        if workspace_mb is not None:
-            if workspace_mb <= 0:
-                raise ValueError("workspace_mb must be positive")
-            config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace_mb * BYTES_PER_MIB)
-        profile = builder.create_optimization_profile()
-        has_dynamic = False
-        for index in range(network.num_inputs):
-            tensor = network.get_input(index)
-            shapes = profiles.get(tensor.name)
-            if any(dim < 0 for dim in tensor.shape):
-                if shapes is None:
-                    raise ValueError(f"A concrete profile is required for {tensor.name} in {source}")
-                profile.set_shape(tensor.name, *shapes)
-                has_dynamic = True
-            elif shapes is not None and any(tuple(shape) != tuple(tensor.shape) for shape in shapes):
-                raise ValueError(f"Profile for {tensor.name} disagrees with fixed ONNX shape {tensor.shape}")
-        if has_dynamic:
-            config.add_optimization_profile(profile)
-        serialized = builder.build_serialized_network(network, config)
-        if serialized is None:
-            raise RuntimeError(f"TensorRT failed to build {source}")
-        # Publish as one generation. The sidecar is the plan's proof of completion, so it goes
-        # last: drop the old one, swap the plan in atomically, then publish the new sidecar
-        # atomically. A crash at any point leaves at worst a plan without a sidecar, which
-        # `_check_reusable` rebuilds -- never an old plan paired with new metadata. The plan path
-        # itself always holds a complete file, so a concurrent reader never sees it missing.
-        sidecar = destination.with_suffix(".plan.json")
-        metadata = json.dumps(_sidecar(source, key, precision, tf32, workspace_mb), indent=2)
-        temporaries: list[str] = []
-        try:
-            fd, temporary = tempfile.mkstemp(dir=destination.parent, suffix=".plan.tmp")
-            temporaries.append(temporary)
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(serialized)
-            fd, temporary_sidecar = tempfile.mkstemp(dir=destination.parent, suffix=".plan.json.tmp")
-            temporaries.append(temporary_sidecar)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(metadata)
-            sidecar.unlink(missing_ok=True)
-            os.replace(temporary, destination)
-            os.replace(temporary_sidecar, sidecar)
-        finally:
-            for path in temporaries:
-                Path(path).unlink(missing_ok=True)
-        return destination
+    result = _build_or_reuse_cached(
+        destination,
+        can_reuse=lambda allow_refresh: bool(
+            not force
+            and non_empty_file(destination)
+            and _check_reusable(destination, source, precision, tf32, workspace_mb, allow_refresh=allow_refresh)
+        ),
+        build_fn=_build,
+        make_sidecar=lambda: _sidecar(source, key, precision, tf32, workspace_mb),
+    )
+    assert isinstance(result, Path)
+    return result
+
+
+def build_cached_network(
+    name: str, populate_fn: Callable[[Any, Any], None], *, profiles: Profiles,
+    precision: str = DEFAULT_PRECISION, tf32: bool = True, workspace_mb: int | None = None,
+    optimization_level: int | None = None, schema: str = "v1", device_id: int = DEFAULT_DEVICE_ID,
+    models_dir: Path | str | None = None, force: bool = False,
+) -> Path | bytes:
+    """Build or reuse a fingerprinted plan for a programmatic network (returns ``bytes`` when uncached/unwritable)."""
+    if not name or "/" in name or "\\" in name or name in (".", ".."):
+        raise ValueError(f"Invalid TensorRT cached network name: {name!r}")
+    key = _key_spec(
+        profiles, precision, device_id, tf32, workspace_mb, optimization_level=optimization_level, schema=schema
+    )
+
+    def _build() -> Any:
+        return _build_serialized_network(
+            name,
+            lambda net, trt, _log: populate_fn(net, trt),
+            profiles=profiles,
+            precision=precision,
+            tf32=tf32,
+            workspace_mb=workspace_mb,
+            optimization_level=optimization_level,
+        )
+
+    if models_dir is None:
+        return bytes(_build())
+    destination = _cache_plan_path(name, key, models_dir)
+
+    def _can_reuse(_allow_refresh: bool) -> bool:
+        if force or not non_empty_file(destination):
+            return False
+        recorded = read_sidecar(destination)
+        if recorded is None or "schema" not in recorded:
+            logging.getLogger(__name__).warning("%s has no valid sidecar (interrupted build?); rebuilding it", destination.name)
+            return False
+        fields = ("precision", "tf32", "workspace_mb", "optimization_level", "schema")
+        _check_option_fields(destination, recorded, tuple((f, key.get(f)) for f in fields))
+        return True
+
+    return _build_or_reuse_cached(
+        destination, can_reuse=_can_reuse, build_fn=_build, make_sidecar=lambda: dict(key), allow_memory_fallback=True
+    )
