@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import math
 from dataclasses import dataclass, replace
@@ -229,7 +230,7 @@ def _extract_submesh(
     if float(np.linalg.det(rot)) < 0.0:
         faces = faces[:, [0, 2, 1]].copy()
 
-    cull_backfaces = bool(getattr(geom, "is_watertight", False))
+    cull_backfaces = bool(getattr(geom, "is_volume", False))
     visual = getattr(geom, "visual", None)
     kind = str(getattr(visual, "kind", "") or "").lower()
     mat = getattr(visual, "material", None)
@@ -288,6 +289,103 @@ def _extract_submesh(
     )
 
 
+def resolve_trimesh_path(mesh_path: Path | None) -> Path | None:
+    """Return the resolved path when ``mesh_path`` targets a supported ``trimesh`` file, else ``None``."""
+    if mesh_path is None or mesh_path.suffix.lower() not in _TRIMESH_SUFFIXES:
+        return None
+    try:
+        resolved = mesh_path.expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if resolved.is_file() and resolved.suffix.lower() in _TRIMESH_SUFFIXES:
+        return resolved
+    return None
+
+
+def _load_render_submeshes_with_status(
+    vertices_mm: np.ndarray,
+    faces: np.ndarray,
+    *,
+    vertex_colors: np.ndarray | None = None,
+    mesh_path: Path | None = None,
+    max_texture_side: int = DEFAULT_CAD_PROMPTED.max_texture_side,
+) -> tuple[list[_RenderSubmesh], bool]:
+    """Load colored/textured submeshes via confined ``trimesh`` or fall back to raw arrays.
+
+    Returns ``(submeshes, used_fallback)``, where ``used_fallback`` is ``True`` only when
+    ``trimesh`` was expected to load a supported file and failed or returned no submeshes.
+    """
+    used_fallback = False
+    resolved_mesh = resolve_trimesh_path(mesh_path) if vertex_colors is None else None
+    if resolved_mesh is not None:
+        try:
+            import trimesh
+        except ImportError as exc:
+            try:
+                installed = importlib.util.find_spec("trimesh") is not None
+            except ValueError:
+                installed = False
+            if installed:
+                used_fallback = True
+                logger.warning(
+                    "Falling back to raw geometry after trimesh import failed for %s: %s",
+                    resolved_mesh.name,
+                    exc,
+                )
+            elif not _MISSING_TRIMESH_WARNED[0] and resolved_mesh.suffix.lower() in {".glb", ".gltf", ".obj"}:
+                logger.warning(
+                    "Optional package `trimesh` is not installed; falling back to untextured mesh arrays for %s",
+                    resolved_mesh.name,
+                )
+                _MISSING_TRIMESH_WARNED[0] = True
+        else:
+            try:
+                resolver = _make_confined_resolver(resolved_mesh.parent, trimesh)
+                loaded = trimesh.load(str(resolved_mesh), force="scene", resolver=resolver, process=False)
+                subs: list[_RenderSubmesh] = []
+                for node_name in loaded.graph.nodes_geometry:
+                    xform, geom_name = loaded.graph[node_name]
+                    geom = loaded.geometry.get(geom_name)
+                    if geom is None:
+                        continue
+                    sub = _extract_submesh(
+                        geom, np.asarray(xform, dtype=np.float64), max_texture_side=max_texture_side
+                    )
+                    if sub is not None:
+                        subs.append(sub)
+                if subs:
+                    return subs, False
+                used_fallback = True
+                logger.warning(
+                    "Falling back to raw geometry because trimesh produced no valid submeshes for %s",
+                    resolved_mesh.name,
+                )
+            except Exception as exc:  # noqa: BLE001 -- fall back cleanly to raw vertices/faces
+                used_fallback = True
+                logger.warning(
+                    "Falling back to raw geometry after trimesh load failed for %s: %s", resolved_mesh.name, exc
+                )
+
+    verts = np.asarray(vertices_mm, dtype=np.float32)
+    tris = np.asarray(faces, dtype=np.int32)
+    err = _validate_mesh_arrays(verts, tris)
+    if err is not None:
+        raise ValueError(err)
+    vcols = _normalize_rgb(vertex_colors, expected_len=verts.shape[0])
+    return (
+        [
+            _RenderSubmesh(
+                vertices=verts,
+                faces=tris,
+                vertex_colors=vcols,
+                solid_color=None if vcols is not None else _DEFAULT_SOLID_GRAY.copy(),
+                cull_backfaces=False,
+            )
+        ],
+        used_fallback,
+    )
+
+
 def load_render_submeshes(
     vertices_mm: np.ndarray,
     faces: np.ndarray,
@@ -297,58 +395,14 @@ def load_render_submeshes(
     max_texture_side: int = DEFAULT_CAD_PROMPTED.max_texture_side,
 ) -> list[_RenderSubmesh]:
     """Load colored/textured submeshes via confined ``trimesh`` or fall back to raw arrays."""
-    if mesh_path is not None and mesh_path.suffix.lower() in _TRIMESH_SUFFIXES:
-        try:
-            resolved_mesh = mesh_path.expanduser().resolve()
-        except (OSError, RuntimeError, ValueError):
-            resolved_mesh = None
-        if resolved_mesh is not None and resolved_mesh.is_file() and resolved_mesh.suffix.lower() in _TRIMESH_SUFFIXES:
-            try:
-                import trimesh
-            except ImportError:
-                if not _MISSING_TRIMESH_WARNED[0] and resolved_mesh.suffix.lower() in {".glb", ".gltf", ".obj"}:
-                    logger.warning(
-                        "Optional package `trimesh` is not installed; falling back to untextured mesh arrays for %s",
-                        resolved_mesh.name,
-                    )
-                    _MISSING_TRIMESH_WARNED[0] = True
-            else:
-                try:
-                    resolver = _make_confined_resolver(resolved_mesh.parent, trimesh)
-                    loaded = trimesh.load(str(resolved_mesh), force="scene", resolver=resolver, process=False)
-                    subs: list[_RenderSubmesh] = []
-                    for node_name in loaded.graph.nodes_geometry:
-                        xform, geom_name = loaded.graph[node_name]
-                        geom = loaded.geometry.get(geom_name)
-                        if geom is None:
-                            continue
-                        sub = _extract_submesh(
-                            geom, np.asarray(xform, dtype=np.float64), max_texture_side=max_texture_side
-                        )
-                        if sub is not None:
-                            subs.append(sub)
-                    if subs:
-                        return subs
-                except Exception as exc:  # noqa: BLE001 -- fall back cleanly to raw vertices/faces
-                    logger.warning(
-                        "Falling back to raw geometry after trimesh load failed for %s: %s", resolved_mesh.name, exc
-                    )
-
-    verts = np.asarray(vertices_mm, dtype=np.float32)
-    tris = np.asarray(faces, dtype=np.int32)
-    err = _validate_mesh_arrays(verts, tris)
-    if err is not None:
-        raise ValueError(err)
-    vcols = _normalize_rgb(vertex_colors, expected_len=verts.shape[0])
-    return [
-        _RenderSubmesh(
-            vertices=verts,
-            faces=tris,
-            vertex_colors=vcols,
-            solid_color=None if vcols is not None else _DEFAULT_SOLID_GRAY.copy(),
-            cull_backfaces=False,
-        )
-    ]
+    subs, _ = _load_render_submeshes_with_status(
+        vertices_mm,
+        faces,
+        vertex_colors=vertex_colors,
+        mesh_path=mesh_path,
+        max_texture_side=max_texture_side,
+    )
+    return subs
 
 
 def _barycentric(
@@ -795,18 +849,14 @@ def _rasterize_view_zbuf(
     return rgb, mask, proj_ext
 
 
-def render_cad_templates(
+def _render_cad_templates_with_status(
     vertices_mm: np.ndarray,
     faces: np.ndarray,
     *,
     spec: TemplateRenderSpec | None = None,
     vertex_colors: np.ndarray | None = None,
     mesh_path: Path | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Render ``spec.num_views * spec.num_inplane_rotations`` perspective-correct RGB + mask templates.
-
-    Returns ``(rgb_views [V, S, S, 3], mask_views [V, S, S], proj_extents_m [V, 2])``.
-    """
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
     cfg = spec or TemplateRenderSpec()
     num_views = cfg.num_views
     num_inplane_rotations = cfg.num_inplane_rotations
@@ -814,7 +864,7 @@ def render_cad_templates(
     if num_views <= 0 or num_inplane_rotations <= 0 or image_size <= 0:
         raise ValueError("num_views, num_inplane_rotations, and image_size must be positive")
 
-    subs = load_render_submeshes(
+    subs, used_fallback = _load_render_submeshes_with_status(
         vertices_mm,
         faces,
         vertex_colors=vertex_colors,
@@ -864,7 +914,9 @@ def render_cad_templates(
             if r_idx == 0:
                 rgb_v, mask_v, proj_v = rgb0, mask0, proj0
             elif (r_idx * 4) % num_inplane_rotations == 0:
-                # Exact 90-degree multiples around the optical axis are lossless pixel permutations.
+                # Fast path for 90-degree multiples: lossless pixel rotation of the 0-degree render.
+                # The mask matches a re-render, while directional shading rotates with the image
+                # rather than staying fixed in camera space.
                 k_ccw = (r_idx * 4) // num_inplane_rotations
                 rgb_v = np.ascontiguousarray(np.rot90(rgb0, k=-k_ccw))
                 mask_v = np.ascontiguousarray(np.rot90(mask0, k=-k_ccw))
@@ -877,4 +929,26 @@ def render_cad_templates(
             proj_out[idx] = proj_v
             idx += 1
 
+    return rgb_out, mask_out, proj_out, used_fallback
+
+
+def render_cad_templates(
+    vertices_mm: np.ndarray,
+    faces: np.ndarray,
+    *,
+    spec: TemplateRenderSpec | None = None,
+    vertex_colors: np.ndarray | None = None,
+    mesh_path: Path | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Render ``spec.num_views * spec.num_inplane_rotations`` perspective-correct RGB + mask templates.
+
+    Returns ``(rgb_views [V, S, S, 3], mask_views [V, S, S], proj_extents_m [V, 2])``.
+    """
+    rgb_out, mask_out, proj_out, _ = _render_cad_templates_with_status(
+        vertices_mm,
+        faces,
+        spec=spec,
+        vertex_colors=vertex_colors,
+        mesh_path=mesh_path,
+    )
     return rgb_out, mask_out, proj_out

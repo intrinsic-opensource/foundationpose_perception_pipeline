@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections import OrderedDict
 from pathlib import Path
@@ -16,7 +17,10 @@ from PIL import Image
 from foundationpose_perception_pipeline.config import DEFAULT_CAD_PROMPTED, CadPromptedSettings
 from foundationpose_perception_pipeline.geometry import bbox_from_mask_or_none
 from foundationpose_perception_pipeline.inference.cad_prompted.backend import CadPromptedConfig
-from foundationpose_perception_pipeline.inference.cad_prompted.renderer import TemplateRenderSpec
+from foundationpose_perception_pipeline.inference.cad_prompted.renderer import (
+    TemplateRenderSpec,
+    resolve_trimesh_path,
+)
 from foundationpose_perception_pipeline.inference.cad_prompted.scoring import score_proposals_for_cad
 from foundationpose_perception_pipeline.inference.cad_prompted.templates import (
     CAD_SHA256_RE,
@@ -99,8 +103,9 @@ class CadPromptedDetector:
 
         # Content-addressed LRU RAM cache keyed by cad_sha256; cad_key -> sha index supports eviction by caller key.
         self._template_banks: OrderedDict[str, CadTemplateBank] = OrderedDict()
-        self._key_to_sha: dict[str, str] = {}
-        self._mesh_stat_sha: dict[tuple[tuple[str, int, int], ...], str] = {}
+        self._key_to_sha: OrderedDict[str, str] = OrderedDict()
+        self._max_key_to_sha = max(self.max_cached_banks * 16, 4096)
+        self._mesh_stat_sha: dict[tuple[Any, ...], str] = {}
 
     def set_image(
         self,
@@ -131,8 +136,8 @@ class CadPromptedDetector:
             if cam_arr.shape != (3, 3) or not np.all(np.isfinite(cam_arr)):
                 raise ValueError(f"Expected finite (3, 3) camera_matrix, got shape {cam_arr.shape}")
 
-        backbone_out, rgb, height, width = self.mask_generator.encode_image(image)
         try:
+            backbone_out, rgb, height, width = self.mask_generator.encode_image(image)
             boxes_xyxy, box_scores = self.box_proposer.propose_boxes(
                 rgb, box_threshold=self.config.gdino_box_thresh
             )
@@ -225,10 +230,15 @@ class CadPromptedDetector:
     ) -> str:
         spec = self._render_spec()
         # Stat-cache only when trimesh reads the file directly (no vertex_colors override).
-        if has_trimesh() and vertex_colors is None and mesh_path is not None and mesh_path.is_file():
-            resolved = mesh_path.expanduser().resolve()
+        resolved = resolve_trimesh_path(mesh_path) if (has_trimesh() and vertex_colors is None) else None
+        if resolved is not None:
             files = [resolved, *mesh_sidecar_paths(resolved)]
-            stat_key = tuple((str(p), st.st_mtime_ns, st.st_size) for p in files for st in (p.stat(),))
+            verts = np.ascontiguousarray(vertices_mm, dtype=np.float32)
+            stat_key: tuple[Any, ...] = (
+                verts.shape,
+                hashlib.sha256(verts.tobytes()).hexdigest(),
+                tuple((str(p), st.st_mtime_ns, st.st_size) for p in files for st in (p.stat(),)),
+            )
             cached_sha = self._mesh_stat_sha.get(stat_key)
             if cached_sha is not None:
                 return cached_sha
@@ -252,6 +262,12 @@ class CadPromptedDetector:
             mesh_path=None,
         )
 
+    def _remember_key_sha(self, cad_key: str, sha: str) -> None:
+        self._key_to_sha[cad_key] = sha
+        self._key_to_sha.move_to_end(cad_key)
+        while len(self._key_to_sha) > self._max_key_to_sha:
+            self._key_to_sha.popitem(last=False)
+
     def _get_or_build_bank(
         self,
         cad_key: str,
@@ -268,7 +284,7 @@ class CadPromptedDetector:
         bank = self._template_banks.get(sha)
         if bank is not None:
             self._template_banks.move_to_end(sha)
-            self._key_to_sha[cad_key] = sha
+            self._remember_key_sha(cad_key, sha)
             return bank
 
         bank = build_or_load_template_bank(
@@ -288,11 +304,13 @@ class CadPromptedDetector:
         self._template_banks.move_to_end(sha)
         while len(self._template_banks) > self.max_cached_banks:
             evicted_sha, _ = self._template_banks.popitem(last=False)
-            self._key_to_sha = {k: v for k, v in self._key_to_sha.items() if v != evicted_sha}
+            if self.template_cache_dir is None:
+                for k in [k for k, v in self._key_to_sha.items() if v == evicted_sha]:
+                    del self._key_to_sha[k]
             self._mesh_stat_sha = {k: v for k, v in self._mesh_stat_sha.items() if v != evicted_sha}
             if self.patch_matcher is not None:
                 self.patch_matcher.evict_bank(evicted_sha)
-        self._key_to_sha[cad_key] = sha
+        self._remember_key_sha(cad_key, sha)
         return bank
 
     def set_cad_prompt(
@@ -416,22 +434,38 @@ class CadPromptedDetector:
         return state
 
     def evict_template_bank(self, cad_key_or_sha: str, *, remove_disk_cache: bool = False) -> bool:
-        """Publicly evict a cached CAD template bank from RAM (and optionally disk)."""
-        sha = self._key_to_sha.pop(cad_key_or_sha, cad_key_or_sha)
-        self._key_to_sha = {k: v for k, v in self._key_to_sha.items() if v != sha}
+        """Publicly evict a cached CAD template bank from RAM (and optionally disk).
+
+        Disk eviction requires either a tracked ``cad_key`` or a full 64-character hex SHA-256
+        so prefixes cannot remove a disk file while leaving the RAM entry behind.
+        """
+        sha = self._key_to_sha.get(cad_key_or_sha, cad_key_or_sha)
         removed = self._template_banks.pop(sha, None) is not None
         if self.patch_matcher is not None:
             self.patch_matcher.evict_bank(sha)
         self._mesh_stat_sha = {k: v for k, v in self._mesh_stat_sha.items() if v != sha}
-        if remove_disk_cache and self.template_cache_dir is not None and CAD_SHA256_RE.fullmatch(sha):
+        drop_key_mapping = self.template_cache_dir is None
+        if (
+            remove_disk_cache
+            and self.template_cache_dir is not None
+            and len(sha) == 64
+            and CAD_SHA256_RE.fullmatch(sha)
+        ):
             path = cache_file_path(self.template_cache_dir, sha)
-            try:
-                with advisory_lock(path.with_suffix(".lock")):
-                    if path.exists():
-                        path.unlink(missing_ok=True)
-                        removed = True
-            except OSError as exc:
-                logger.warning("Failed to remove template cache file %s: %s", path, exc)
+            if path.exists():
+                try:
+                    with advisory_lock(path.with_suffix(".lock")):
+                        if path.exists():
+                            path.unlink(missing_ok=True)
+                            removed = True
+                    drop_key_mapping = True
+                except OSError as exc:
+                    logger.warning("Failed to remove template cache file %s: %s", path, exc)
+            else:
+                drop_key_mapping = True
+        if drop_key_mapping:
+            for k in [k for k, v in self._key_to_sha.items() if v == sha]:
+                del self._key_to_sha[k]
         return removed
 
     def clear_template_banks(self) -> None:

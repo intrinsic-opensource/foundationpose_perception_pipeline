@@ -24,7 +24,7 @@ from foundationpose_perception_pipeline.inference.cad_prompted.templates import 
     compute_mask_shape_stats,
     crop_and_normalize_masked_rgb,
 )
-from foundationpose_perception_pipeline.inference.pose import resize_mask_nearest
+from foundationpose_perception_pipeline.inference.pose import resize_mask_nearest, scale_box_xyxy
 from foundationpose_perception_pipeline.inference.sam2.proposals import SceneProposals
 
 _MIN_DEPTH_POINTS = 3
@@ -40,23 +40,41 @@ def _observed_camera_xy_extents(
 ) -> tuple[np.ndarray, float] | None:
     """Compute observed 2D camera-XY ``minAreaRect`` extents ``(short_m, long_m)`` and 3D max span."""
     dh, dw = depth_m.shape
-    if dh <= 0 or dw <= 0:
+    mh, mw = mask_bool.shape
+    if dh <= 0 or dw <= 0 or mh <= 0 or mw <= 0:
         return None
-    if mask_bool.shape == (dh, dw):
-        mask_d = mask_bool
-        if box_xyxy is not None and np.all(np.isfinite(box_xyxy)):
-            clamped = clamp_box_xyxy(box_xyxy, dw, dh)
+    box_arr = np.asarray(box_xyxy, dtype=np.float64).reshape(-1) if box_xyxy is not None else None
+    has_finite_box = box_arr is not None and box_arr.size == 4 and bool(np.all(np.isfinite(box_arr)))
+    if (mh, mw) == (dh, dw):
+        if has_finite_box:
+            clamped = clamp_box_xyxy(box_arr, dw, dh)
             if clamped is None:
                 return None
             x0, y0, x1, y1 = clamped
         else:
             x0, y0, x1, y1 = 0, 0, dw, dh
+        roi_mask = mask_bool[y0:y1, x0:x1]
+    elif has_finite_box:
+        src_clamped = clamp_box_xyxy(box_arr, mw, mh)
+        if src_clamped is None:
+            return None
+        sx0, sy0, sx1, sy1 = src_clamped
+        scaled = scale_box_xyxy(
+            [float(sx0), float(sy0), float(sx1), float(sy1)],
+            src_size_wh=(mw, mh),
+            dst_size_wh=(dw, dh),
+        )
+        dst_clamped = clamp_box_xyxy(np.asarray(scaled, dtype=np.float64), dw, dh)
+        if dst_clamped is None:
+            return None
+        x0, y0, x1, y1 = dst_clamped
+        roi_mask = resize_mask_nearest(mask_bool[sy0:sy1, sx0:sx1], (x1 - x0, y1 - y0))
     else:
-        mask_d = resize_mask_nearest(mask_bool, (dw, dh))
         x0, y0, x1, y1 = 0, 0, dw, dh
+        roi_mask = resize_mask_nearest(mask_bool, (dw, dh))
 
     step = roi_subsample_step(y1 - y0, x1 - x0)
-    sub_mask = mask_d[y0:y1:step, x0:x1:step]
+    sub_mask = roi_mask[::step, ::step]
     sub_depth = depth_m[y0:y1:step, x0:x1:step]
     ry, rx = np.nonzero(sub_mask & np.isfinite(sub_depth) & (sub_depth > 0.0))
     ys, xs = ry * step + y0, rx * step + x0
@@ -244,7 +262,7 @@ def _visibility_factors(
     cfg: CadPromptedSettings,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return ``(vis_factors, valid_views)`` where empty views get ``0.0`` (never floored up)."""
-    valid_views = (template_areas > 0.0) & np.any(patch_fg_masks, axis=1)
+    valid_views = np.isfinite(template_areas) & (template_areas > 0.0) & np.any(patch_fg_masks, axis=1)
     if not np.any(valid_views):
         return np.zeros_like(template_areas, dtype=np.float32), valid_views
     max_area = float(template_areas[valid_views].max())
@@ -332,8 +350,9 @@ def score_proposals_for_cad(
     if len(proposals) == 0:
         return empty
 
+    finite_cls = np.all(np.isfinite(template_bank.cls_tokens), axis=1)
     vis_factors, valid_views = _visibility_factors(
-        template_bank.template_areas, template_bank.patch_fg_masks, cfg
+        np.where(finite_cls, template_bank.template_areas, 0.0), template_bank.patch_fg_masks, cfg
     )
     if not np.any(valid_views):
         return empty

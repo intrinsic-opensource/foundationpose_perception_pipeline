@@ -11,7 +11,9 @@ import importlib.util
 import json
 import logging
 import math
+import os
 import re
+import stat
 import zipfile
 import zlib
 from collections.abc import Callable
@@ -35,8 +37,9 @@ from foundationpose_perception_pipeline.geometry import (
 )
 from foundationpose_perception_pipeline.inference.cad_prompted.renderer import (
     TemplateRenderSpec,
+    _render_cad_templates_with_status,
     compute_mesh_extents_and_diameter_m,
-    render_cad_templates,
+    resolve_trimesh_path,
 )
 from foundationpose_perception_pipeline.inference.models import DEFAULT_DINOV2_CROP_SIZE
 from foundationpose_perception_pipeline.io.files import (
@@ -52,7 +55,25 @@ _CACHE_SCHEMA_VERSION = "cad-bank-v2"
 CAD_SHA256_RE = re.compile(r"[0-9a-f]{32,64}")
 _SIDE_ASSET_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".bmp", ".tga", ".mtl", ".bin"})
 _MTL_TEX_KEYWORDS = frozenset({"bump", "disp", "decal", "norm"})
+_MTL_OPT_1ARG = frozenset({"-blendu", "-blendv", "-boost", "-cc", "-clamp", "-imfchan", "-texres", "-bm", "-type"})
+_MTL_OPT_2ARG = frozenset({"-mm"})
+_MTL_OPT_FLOAT3 = frozenset({"-o", "-s", "-t"})
 _EXTERNAL_URI_PREFIXES = ("data:", "http://", "https://", "file://", "ftp://")
+_EXPECTED_BANK_ARCHIVE_ENTRIES = frozenset(
+    {
+        "cad_sha256.npy",
+        "cls_tokens.npy",
+        "patch_tokens.npy",
+        "patch_fg_masks.npy",
+        "extents_m.npy",
+        "diameter_m.npy",
+        "template_areas.npy",
+        "template_aspect_ratios.npy",
+        "template_fill_ratios.npy",
+        "template_proj_extents_m.npy",
+        "num_inplane_rotations.npy",
+    }
+)
 
 
 def has_trimesh() -> bool:
@@ -145,7 +166,13 @@ def crop_and_normalize_masked_rgb(
         # allocate multi-megabyte full-resolution masked RGB/float32 mask copies before INTER_AREA.
         step = max(1, sq_side // (crop_size * 2))
         sub_m_s = sub_mask[::step, ::step]
-        sub_rgb_s = rgb_u8[y0:y1:step, x0:x1:step]
+        if np.any(sub_m_s):
+            sub_rgb_s = rgb_u8[y0:y1:step, x0:x1:step]
+            used_unstrided = False
+        else:
+            sub_m_s = sub_mask
+            sub_rgb_s = rgb_u8[y0:y1, x0:x1]
+            used_unstrided = True
         masked_sub = np.where(sub_m_s[:, :, None], sub_rgb_s, 0)
         scale = crop_size / float(sq_side)
         dst_w = max(1, min(crop_size, round(bw * scale)))
@@ -157,10 +184,15 @@ def crop_and_normalize_masked_rgb(
             masked_sub, (dst_w, dst_h), interpolation=cv2.INTER_AREA
         )
         resized_mask = np.zeros((crop_size, crop_size), dtype=np.float32)
-        resized_mask[oy : oy + dst_h, ox : ox + dst_w] = (
-            cv2.resize(sub_m_s.astype(np.uint8) * 255, (dst_w, dst_h), interpolation=cv2.INTER_AREA).astype(np.float32)
-            / 255.0
-        )
+        if used_unstrided:
+            resized_mask[oy : oy + dst_h, ox : ox + dst_w] = cv2.resize(
+                sub_m_s.astype(np.float32), (dst_w, dst_h), interpolation=cv2.INTER_AREA
+            )
+        else:
+            resized_mask[oy : oy + dst_h, ox : ox + dst_w] = (
+                cv2.resize(sub_m_s.astype(np.uint8) * 255, (dst_w, dst_h), interpolation=cv2.INTER_AREA).astype(np.float32)
+                / 255.0
+            )
     else:
         sub_rgb = rgb_u8[y0:y1, x0:x1]
         masked_sub = np.where(sub_mask[:, :, None], sub_rgb, 0)
@@ -218,6 +250,49 @@ def compute_mask_shape_stats(
     return ar, fill, border_clipped
 
 
+def _is_float_token(token: str) -> bool:
+    try:
+        float(token)
+    except ValueError:
+        return False
+    return True
+
+
+def _strip_mtl_options(rest: str) -> str:
+    """Strip known leading Wavefront ``.mtl`` texture options while preserving spaces in the filename."""
+    cur = rest.strip()
+    while cur:
+        head_split = cur.split(None, 1)
+        if len(head_split) < 2:
+            return cur
+        opt, after = head_split[0].lower(), head_split[1]
+        if opt in _MTL_OPT_1ARG:
+            parts = after.split(None, 1)
+            if len(parts) < 2:
+                return cur
+            cur = parts[1]
+        elif opt in _MTL_OPT_2ARG:
+            parts = after.split(None, 2)
+            if len(parts) < 3:
+                return cur
+            cur = parts[2]
+        elif opt in _MTL_OPT_FLOAT3:
+            consumed = 0
+            rem = after
+            while consumed < 3:
+                parts = rem.split(None, 1)
+                if len(parts) < 2 or not _is_float_token(parts[0]):
+                    break
+                rem = parts[1]
+                consumed += 1
+            if consumed == 0:
+                return cur
+            cur = rem
+        else:
+            return cur
+    return cur
+
+
 def _extract_asset_refs(path: Path) -> list[str]:
     """Extract relative external asset references declared inside a ``.gltf``, ``.obj``, ``.mtl``, or ``.ply``."""
     suffix = path.suffix.lower()
@@ -245,7 +320,7 @@ def _extract_asset_refs(path: Path) -> list[str]:
                     if suffix == ".obj" and head == "mtllib" and len(parts) >= 2:
                         refs.append(stripped[len(parts[0]) :].strip())
                     elif suffix == ".mtl" and (head.startswith("map_") or head in _MTL_TEX_KEYWORDS) and len(parts) >= 2:
-                        refs.append(parts[-1])
+                        refs.append(_strip_mtl_options(stripped[len(parts[0]) :]))
         elif suffix == ".ply":
             with path.open("rb") as fh:
                 for _ in range(512):
@@ -363,8 +438,12 @@ def compute_cad_sha256(
             f"|floor={cfg.dark_albedo_floor:.2f}"
         ).encode()
     )
-    if mesh_path is not None and mesh_path.is_file() and use_trimesh:
-        _hash_mesh_file_and_sidecars(hasher, mesh_path)
+    resolved_mesh = resolve_trimesh_path(mesh_path) if (use_trimesh and vertex_colors is None) else None
+    if resolved_mesh is not None:
+        _hash_mesh_file_and_sidecars(hasher, resolved_mesh)
+        verts = np.ascontiguousarray(vertices_mm, dtype=np.float32)
+        hasher.update(f"|verts:{verts.shape}".encode())
+        hasher.update(verts.tobytes())
     else:
         verts = np.ascontiguousarray(vertices_mm, dtype=np.float32)
         tris = np.ascontiguousarray(faces, dtype=np.int32)
@@ -394,10 +473,36 @@ def _try_load_cached_bank(
     patch_grid: int,
     descriptor_dim: int | None = None,
 ) -> CadTemplateBank | None:
+    expected_patches = patch_grid * patch_grid
+    max_dim = descriptor_dim if descriptor_dim is not None else 4096
+    max_bytes = num_views * (expected_patches + 1) * max_dim * 4 + 16 * 1024 * 1024
     try:
-        if not cache_path.is_file():
+        try:
+            fd = os.open(cache_path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+        except FileNotFoundError:
             return None
-        with cache_path.open("rb") as fh:
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+                logger.warning("Ignoring invalid CAD template cache %s", cache_path)
+                return None
+            with zipfile.ZipFile(fh, "r") as zf:
+                infos = zf.infolist()
+                names = [info.filename for info in infos]
+                if (
+                    len(names) != len(set(names))
+                    or set(names) != _EXPECTED_BANK_ARCHIVE_ENTRIES
+                    or any(
+                        info.compress_type != zipfile.ZIP_STORED
+                        or info.file_size != info.compress_size
+                        or info.file_size > max_bytes
+                        for info in infos
+                    )
+                    or sum(info.file_size for info in infos) > st.st_size
+                ):
+                    logger.warning("Ignoring unexpected CAD template cache archive %s", cache_path)
+                    return None
+            fh.seek(0)
             loaded = np.load(fh, allow_pickle=False)
             if not isinstance(loaded, np.lib.npyio.NpzFile):
                 logger.warning("Ignoring non-archive CAD template cache %s", cache_path)
@@ -419,7 +524,6 @@ def _try_load_cached_bank(
         logger.warning("Ignoring unreadable CAD template cache %s: %s", cache_path, exc)
         return None
 
-    expected_patches = patch_grid * patch_grid
     dim = cls_tokens.shape[1] if cls_tokens.ndim == 2 else 0
     checks = (
         (cls_tokens, (num_views, dim), True),
@@ -442,6 +546,7 @@ def _try_load_cached_bank(
             for arr, shape, check_fin in checks
         )
         or np.any(extents_m < 0.0)
+        or not (float(extents_m[0]) <= float(extents_m[1]) <= float(extents_m[2]))
     ):
         logger.warning("Ignoring invalid or mismatched CAD template cache %s", cache_path)
         return None
@@ -462,9 +567,9 @@ def _try_load_cached_bank(
 
 
 def _save_cached_bank(cache_path: Path, bank: CadTemplateBank) -> None:
-    """Atomically save an uncompressed ``.npz`` bank with world-readable (0o644) permissions."""
+    """Atomically save an uncompressed ``.npz`` bank with owner-only (0o600) permissions."""
     try:
-        with atomic_write_path(cache_path, prefix=".tmp_cad_bank_", suffix=".npz", mode=0o644) as tmp_path:
+        with atomic_write_path(cache_path, prefix=".tmp_cad_bank_", suffix=".npz") as tmp_path:
             np.savez(
                 tmp_path,
                 cad_sha256=np.array(bank.cad_sha256),
@@ -526,6 +631,7 @@ def build_or_load_template_bank(
     if cached is not None:
         return cached
 
+    lock_acquired = False
     with ExitStack() as stack:
         if cache_path is not None:
             try:
@@ -534,12 +640,13 @@ def build_or_load_template_bank(
                 if exc.errno not in READ_ONLY_ERRNOS and exc.errno != errno.ENAMETOOLONG:
                     logger.warning("Template cache lock unavailable for %s: %s", cache_path, exc)
             else:
+                lock_acquired = True
                 cached = _load()
                 if cached is not None:
                     return cached
 
         extents_m, diameter_m = compute_mesh_extents_and_diameter_m(vertices_mm)
-        rgb_views, mask_views, proj_extents_m = render_cad_templates(
+        rgb_views, mask_views, proj_extents_m, used_fallback = _render_cad_templates_with_status(
             vertices_mm,
             faces,
             spec=cfg,
@@ -571,10 +678,20 @@ def build_or_load_template_bank(
             template_fill[i] = fill
 
         cls_raw, patch_raw = encode_crops_fn(crops)
+        cls_tokens = l2_normalize(cls_raw, axis=-1)
+        patch_tokens = l2_normalize(patch_raw, axis=-1)
+        if not (
+            np.all(np.isfinite(cls_tokens))
+            and np.all(np.isfinite(patch_tokens))
+            and np.all(np.isfinite(extents_m))
+            and math.isfinite(diameter_m)
+            and np.all(np.isfinite(proj_extents_m))
+        ):
+            raise ValueError("Template encoder produced non-finite descriptors or geometry stats")
         bank = CadTemplateBank(
             cad_sha256=sha,
-            cls_tokens=l2_normalize(cls_raw, axis=-1),
-            patch_tokens=l2_normalize(patch_raw, axis=-1),
+            cls_tokens=cls_tokens,
+            patch_tokens=patch_tokens,
             patch_fg_masks=patch_fg_masks,
             extents_m=extents_m,
             diameter_m=diameter_m,
@@ -584,6 +701,6 @@ def build_or_load_template_bank(
             template_proj_extents_m=proj_extents_m,
             num_inplane_rotations=cfg.num_inplane_rotations,
         )
-        if cache_path is not None:
+        if cache_path is not None and lock_acquired and not used_fallback:
             _save_cached_bank(cache_path, bank)
         return bank

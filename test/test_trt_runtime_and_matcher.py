@@ -207,11 +207,58 @@ class TrtEngineAndDeviceBufferTest(unittest.TestCase):
 
             plan = Path(td) / "m.plan"
             plan.write_bytes(b"PLAN")
+            st = plan.stat()
             with self.assertNoLogs(mod.logger, level="WARNING"):
-                mod.TRTEngine(plan, precision="fp16").release()
-            plan.with_suffix(".plan.json").write_text(json.dumps({"precision": "fp32"}), encoding="utf-8")
+                eng_p = mod.TRTEngine(plan, precision="fp16")
+                self.assertEqual(eng_p.source_digest, f"stat:{plan.name}:{st.st_size}:{st.st_mtime_ns}")
+                eng_p.release()
+            plan.with_suffix(".plan.json").write_text(
+                json.dumps(
+                    {
+                        "precision": "fp32",
+                        "model_sha256": "abc123",
+                        "plan_size": st.st_size,
+                        "plan_mtime_ns": st.st_mtime_ns,
+                    }
+                ),
+                encoding="utf-8",
+            )
             with self.assertLogs(mod.logger, level="WARNING"):
-                mod.TRTEngine(plan, precision="fp16").release()
+                eng_p2 = mod.TRTEngine(plan, precision="fp16")
+                self.assertEqual(eng_p2.source_digest, "abc123")
+                eng_p2.release()
+
+            # ONNX load captures sidecar digest matching the opened plan stat, even if ONNX mutates.
+            onnx = Path(td) / "m.onnx"
+            onnx.write_bytes(b"v1")
+            with patch.object(mod, "build_cached_engine", return_value=plan):
+                eng_o = mod.TRTEngine(onnx, precision="fp32")
+            self.assertEqual(eng_o.source_digest, "abc123")
+            eng_o.release()
+            plan.with_suffix(".plan.json").write_text(json.dumps({"model_sha256": "abc123"}), encoding="utf-8")
+            with patch.object(mod, "build_cached_engine", return_value=plan):
+                eng_legacy = mod.TRTEngine(onnx, precision="fp32")
+            self.assertIsNone(eng_legacy.source_digest)
+            eng_legacy.release()
+
+            # Missing plan or deserialize failure calls release() and raises the right exception.
+            with (
+                patch.object(mod.TRTEngine, "release", autospec=True, wraps=mod.TRTEngine.release) as rel_spy,
+                self.assertRaises(mod.PlanLoadError),
+            ):
+                mod.TRTEngine(Path(td) / "missing.plan")
+            self.assertEqual(rel_spy.call_count, 1)
+
+            bad_rt = lambda _l: types.SimpleNamespace(  # noqa: E731
+                deserialize_cuda_engine=lambda _b: (_ for _ in ()).throw(RuntimeError("deserialize boom"))
+            )
+            with (
+                patch.object(mod.trt, "Runtime", bad_rt),
+                patch.object(mod.TRTEngine, "release", autospec=True, wraps=mod.TRTEngine.release) as rel_spy,
+                self.assertRaisesRegex(RuntimeError, "deserialize boom"),
+            ):
+                mod.TRTEngine(plan)
+            self.assertEqual(rel_spy.call_count, 1)
 
     def test_device_buffer_lifecycle_and_sync_infer(self) -> None:
         with _patched_trt_env() as (mod, _, state):
@@ -280,6 +327,15 @@ class TrtEngineAndDeviceBufferTest(unittest.TestCase):
             bad = mod2.DeviceBuffer(16, np.float32)
             with self.assertRaises(RuntimeError):
                 bad.release()
+
+        with _patched_trt_env() as (mod3, _, state3):
+            kept = mod3.DeviceBuffer(16, np.float32)
+            ptr = kept.ptr
+            with patch.object(mod3.cudart, "cudaSetDevice", lambda _d: (11,)), self.assertRaises(RuntimeError):
+                kept.release()
+            self.assertEqual((kept.ptr, kept._released, state3["freed"]), (ptr, False, []))
+            kept.release()
+            self.assertEqual((kept.ptr, kept._released, state3["freed"]), (0, True, [ptr]))
 
     def test_release_resources_drains_all_before_raising(self) -> None:
         seen: list[str] = []

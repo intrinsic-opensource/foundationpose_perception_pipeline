@@ -7,14 +7,24 @@ from __future__ import annotations
 
 import json
 import os
+import stat
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 
+from foundationpose_perception_pipeline.config import DEFAULT_CAD_PROMPTED
 from foundationpose_perception_pipeline.geometry import ensure_rgb_uint8
+from foundationpose_perception_pipeline.inference.cad_prompted import (
+    detector as detector_mod,
+)
+from foundationpose_perception_pipeline.inference.cad_prompted import (
+    templates as templates_mod,
+)
 from foundationpose_perception_pipeline.inference.cad_prompted.backend import CadPromptedConfig
 from foundationpose_perception_pipeline.inference.cad_prompted.detector import CadPromptedDetector
 from foundationpose_perception_pipeline.inference.cad_prompted.renderer import (
@@ -29,6 +39,7 @@ from foundationpose_perception_pipeline.inference.cad_prompted.renderer import (
 )
 from foundationpose_perception_pipeline.inference.cad_prompted.scoring import (
     _appearance_scores,
+    _observed_camera_xy_extents,
     score_proposals_for_cad,
 )
 from foundationpose_perception_pipeline.inference.cad_prompted.templates import (
@@ -36,6 +47,8 @@ from foundationpose_perception_pipeline.inference.cad_prompted.templates import 
     _try_load_cached_bank,
     build_or_load_template_bank,
     cache_file_path,
+    compute_cad_sha256,
+    crop_and_normalize_masked_rgb,
     mesh_sidecar_paths,
 )
 from foundationpose_perception_pipeline.inference.config import (
@@ -169,6 +182,7 @@ class RendererAndScoringTest(unittest.TestCase):
             self.assertEqual((calls, bank1.cad_sha256), (1, bank2.cad_sha256))
 
             cache_path = cache_file_path(cache_dir, bank1.cad_sha256)
+            self.assertEqual(stat.S_IMODE(cache_path.stat().st_mode), 0o600)
             with np.load(cache_path, allow_pickle=False) as d:
                 payload = {k: d[k] for k in d.files}
             payload["extents_m"] = np.array([float("nan"), 0.05, 0.05], dtype=np.float32)
@@ -176,9 +190,189 @@ class RendererAndScoringTest(unittest.TestCase):
             build_or_load_template_bank(verts, faces, _enc, **kw)
             self.assertEqual(calls, 2)
 
+            # Reject compressed archives, unexpected/missing entries, unsorted extents, and symlinks.
+            payload["extents_m"] = np.array([0.05, 0.05, 0.05], dtype=np.float32)
+            load_kw = dict(num_views=4, num_inplane_rotations=1, patch_grid=4, descriptor_dim=8)
+            np.savez_compressed(cache_path, **payload)
+            self.assertIsNone(_try_load_cached_bank(cache_path, bank1.cad_sha256, **load_kw))
+            np.savez(cache_path, **{**payload, "extra": np.array([1])})
+            self.assertIsNone(_try_load_cached_bank(cache_path, bank1.cad_sha256, **load_kw))
+            np.savez(cache_path, **{k: v for k, v in payload.items() if k != "diameter_m"})
+            self.assertIsNone(_try_load_cached_bank(cache_path, bank1.cad_sha256, **load_kw))
+            np.savez(cache_path, **{**payload, "extents_m": np.array([0.06, 0.05, 0.05], dtype=np.float32)})
+            self.assertIsNone(_try_load_cached_bank(cache_path, bank1.cad_sha256, **load_kw))
+            real_target = cache_dir / "real.npz"
+            np.savez(real_target, **payload)
+            cache_path.unlink()
+            os.symlink(real_target, cache_path)
+            self.assertIsNone(_try_load_cached_bank(cache_path, bank1.cad_sha256, **load_kw))
+            cache_path.unlink()
+
             cache_path.write_bytes(b"corrupt")
             build_or_load_template_bank(verts, faces, _enc, **kw)
             self.assertEqual(calls, 3)
+
+    def test_ensure_rgb_dtype_and_pose_renderer_mesh_hook(self) -> None:
+        self.assertEqual(int(ensure_rgb_uint8(np.ones((2, 2, 3), dtype=np.float32))[0, 0, 0]), 255)
+        self.assertEqual(int(ensure_rgb_uint8(np.full((2, 2, 3), 120.0, dtype=np.float32))[0, 0, 0]), 120)
+        for dtype in (np.uint16, np.int32, np.bool_):
+            with self.assertRaises(ValueError):
+                ensure_rgb_uint8(np.ones((2, 2, 3), dtype=dtype))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            custom = root / "custom.ply"
+            custom.write_bytes(b"ply")
+
+            class _CustomRenderer(PoseRenderer):
+                def mesh_path(self, dataset: str, obj_id: int) -> Path:
+                    del dataset, obj_id
+                    return custom
+
+            with patch(
+                "foundationpose_perception_pipeline.geometry.read_binary_little_endian_ply",
+                return_value=_box_mesh_mm(10.0, 20.0, 30.0),
+            ) as reader:
+                self.assertEqual(_CustomRenderer(root).mesh_extents_mm("ds", 1), (10.0, 20.0, 30.0))
+            reader.assert_called_once_with(custom)
+
+    def test_cache_key_trimesh_guards_fallback_skip_and_nan_validation(self) -> None:
+        verts, faces = _box_mesh_mm(50.0, 50.0, 50.0)
+        broken = SimpleNamespace(load=lambda *a, **k: (_ for _ in ()).throw(OSError("transient")))
+        empty_tm = SimpleNamespace(
+            load=lambda *a, **k: SimpleNamespace(graph=SimpleNamespace(nodes_geometry=[]), geometry={})
+        )
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.object(templates_mod, "has_trimesh", return_value=True),
+            patch.object(detector_mod, "has_trimesh", return_value=True),
+        ):
+            mesh = Path(td) / "obj_000001.ply"
+            mesh.write_bytes(b"ply")
+            stl = Path(td) / "obj_000001.stl"
+            stl.write_bytes(b"stl")
+            sha_v1 = compute_cad_sha256(verts, faces, descriptor_id="d", mesh_path=mesh)
+            sha_v2 = compute_cad_sha256(verts * 2.0, faces, descriptor_id="d", mesh_path=mesh)
+            self.assertNotEqual(sha_v1, sha_v2)
+            self.assertEqual(
+                compute_cad_sha256(verts, faces, descriptor_id="d", mesh_path=stl),
+                compute_cad_sha256(verts, faces, descriptor_id="d", mesh_path=None),
+            )
+            vc = np.full_like(verts, 128.0)
+            self.assertEqual(
+                compute_cad_sha256(verts, faces, descriptor_id="d", mesh_path=mesh, vertex_colors=vc),
+                compute_cad_sha256(verts, faces, descriptor_id="d", mesh_path=None, vertex_colors=vc),
+            )
+            noop = SimpleNamespace(release=lambda: None)
+            desc = SimpleNamespace(crop_size=64, patch_grid=4, descriptor_dim=8, descriptor_id="d", encode_crops=_crop_mean_descriptor)
+            det = CadPromptedDetector(noop, desc, box_proposer=noop)
+            self.assertNotEqual(
+                det._resolve_cad_sha256(verts, faces, vertex_colors=None, mesh_path=mesh),
+                det._resolve_cad_sha256(verts * 2.0, faces, vertex_colors=None, mesh_path=mesh),
+            )
+
+            spec = TemplateRenderSpec(num_views=4, num_inplane_rotations=1, image_size=64, crop_size=64)
+            for idx, stub in enumerate((broken, empty_tm)):
+                cdir = Path(td) / f"cache_{idx}"
+                with patch.dict(sys.modules, {"trimesh": stub}):
+                    build_or_load_template_bank(verts, faces, _crop_mean_descriptor, descriptor_id="d", spec=spec, cache_dir=cdir, patch_grid=4, mesh_path=mesh)
+                self.assertEqual(list(cdir.glob("*.npz")) if cdir.exists() else [], [])
+
+            cdir_lock = Path(td) / "cache_lock"
+            with patch.object(templates_mod, "advisory_lock", side_effect=OSError("no lock")):
+                build_or_load_template_bank(verts, faces, _crop_mean_descriptor, descriptor_id="d", spec=spec, cache_dir=cdir_lock, patch_grid=4)
+            self.assertEqual(list(cdir_lock.glob("*.npz")) if cdir_lock.exists() else [], [])
+
+            cdir_nan = Path(td) / "cache_nan"
+
+            def _nan_enc(crops: np.ndarray):
+                cls, pat = _crop_mean_descriptor(crops)
+                cls[0, 0] = float("nan")
+                return cls, pat
+
+            with self.assertRaises(ValueError):
+                build_or_load_template_bank(verts, faces, _nan_enc, descriptor_id="d", spec=spec, cache_dir=cdir_nan, patch_grid=4)
+            self.assertEqual(list(cdir_nan.glob("*.npz")) if cdir_nan.exists() else [], [])
+
+    def test_is_volume_culling_small_mask_depth_thin_crop_and_nan_cls_scoring(self) -> None:
+        verts, faces = _box_mesh_mm(10.0, 10.0, 10.0)
+        for is_volume in (True, False):
+            geom = SimpleNamespace(vertices=verts, faces=faces, is_watertight=True, is_volume=is_volume)
+            sub = _extract_submesh(geom, np.eye(4), max_texture_side=64)
+            assert sub is not None
+            self.assertEqual(sub.cull_backfaces, is_volume)
+
+        mask = np.zeros((720, 960), dtype=bool)
+        mask[101:107, 201:207] = True
+        cam = np.array([[1000.0, 0.0, 960.0], [0.0, 1000.0, 720.0], [0.0, 0.0, 1.0]])
+        self.assertIsNotNone(
+            _observed_camera_xy_extents(
+                mask, np.array([201.0, 101.0, 207.0, 107.0]), np.ones((1440, 1920), np.float32), cam, DEFAULT_CAD_PROMPTED
+            )
+        )
+
+        # 1-pixel-tall mask placed off the stride row falls back to unstrided ROI instead of vanishing.
+        big_rgb = np.full((32, 2048, 3), 255, dtype=np.uint8)
+        big_mask = np.zeros((32, 2048), dtype=bool)
+        big_mask[11, 10:2010] = True
+        crop, patch_fg = crop_and_normalize_masked_rgb(
+            big_rgb, big_mask, np.array([10.0, 10.0, 2010.0, 14.0]), crop_size=64, patch_grid=4
+        )
+        self.assertGreater(float(crop.max() - crop.min()), 1.0)
+        self.assertFalse(bool(patch_fg[0]))
+        self.assertTrue(bool(np.any(patch_fg)))
+
+        # Hand-built bank with a NaN CLS view still matches a valid view.
+        bank = CadTemplateBank(
+            cad_sha256="b" * 64,
+            cls_tokens=np.array([[float("nan"), 0.0], [1.0, 0.0]], dtype=np.float32),
+            patch_tokens=np.array([[[0.0, 1.0]] * 4, [[1.0, 0.0]] * 4], dtype=np.float32),
+            patch_fg_masks=np.ones((2, 4), dtype=bool),
+            extents_m=np.array([0.05, 0.05, 0.05], dtype=np.float32),
+            diameter_m=0.08,
+            template_areas=np.array([400.0, 400.0], dtype=np.float32),
+            template_aspect_ratios=np.array([1.0, 1.0], dtype=np.float32),
+            template_fill_ratios=np.array([1.0, 1.0], dtype=np.float32),
+            template_proj_extents_m=np.array([[0.05, 0.05], [0.05, 0.05]], dtype=np.float32),
+        )
+        sm = np.zeros((32, 32), dtype=bool)
+        sm[8:24, 8:24] = True
+        props = SceneProposals(np.array([[8.0, 8.0, 24.0, 24.0]], np.float32), sm[None], np.array([0.9], np.float32), 32, 32)
+        boxes, scores, _ = score_proposals_for_cad(
+            np.full((32, 32, 3), 120, dtype=np.uint8),
+            props,
+            bank,
+            lambda _: (np.array([[1.0, 0.0]], np.float32), np.array([[[1.0, 0.0]] * 4], np.float32)),
+            crop_size=16,
+            patch_grid=2,
+            confidence_threshold=0.2,
+        )
+        self.assertEqual(len(boxes), 1)
+        self.assertTrue(np.isfinite(float(scores[0])))
+
+    def test_evict_preserves_disk_mapping_requires_full_sha_and_skips_missing_lock(self) -> None:
+        noop = SimpleNamespace(release=lambda: None)
+        desc = SimpleNamespace(crop_size=64, patch_grid=4, descriptor_dim=8, descriptor_id="d", encode_crops=_crop_mean_descriptor)
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td) / "cache"
+            det = CadPromptedDetector(
+                noop, desc, box_proposer=noop, max_cached_banks=1, template_cache_dir=cdir,
+                config=CadPromptedConfig(num_views=4, num_inplane_rotations=1, template_image_size=64),
+            )
+            missing_sha = "f" * 64
+            self.assertFalse(det.evict_template_bank(missing_sha, remove_disk_cache=True))
+            self.assertFalse(cdir.exists())
+
+            det._get_or_build_bank("a", *_box_mesh_mm(10.0, 10.0, 10.0), vertex_colors=None, mesh_path=None, use_disk_cache=True)
+            bank_b = det._get_or_build_bank("b", *_box_mesh_mm(20.0, 20.0, 20.0), vertex_colors=None, mesh_path=None, use_disk_cache=True)
+            self.assertEqual((len(det._template_banks), len(list(cdir.glob("*.npz")))), (1, 2))
+            self.assertTrue(det.evict_template_bank("a", remove_disk_cache=True))
+            self.assertEqual(len(list(cdir.glob("*.npz"))), 1)
+            self.assertFalse(det.evict_template_bank(bank_b.cad_sha256[:32], remove_disk_cache=True))
+            self.assertEqual((len(det._template_banks), len(list(cdir.glob("*.npz")))), (1, 1))
+            self.assertTrue(det.evict_template_bank("b", remove_disk_cache=False))
+            self.assertTrue(det.evict_template_bank("b", remove_disk_cache=True))
+            self.assertEqual(list(cdir.glob("*.npz")), [])
 
     def test_trimmed_patch_matching_tolerates_partial_occlusion(self) -> None:
         tmpl = np.zeros((1, 10, 4), dtype=np.float32)
@@ -221,6 +415,7 @@ class RendererAndScoringTest(unittest.TestCase):
             (asset / "mats").mkdir()
             (asset / "textures" / "albedo.png").write_bytes(b"a")
             (asset / "textures" / "nested" / "diff.png").write_bytes(b"d")
+            (asset / "textures" / "my bump.png").write_bytes(b"m")
             (asset / "textures" / "unused.png").write_bytes(b"u")
             (asset / "buf.bin").write_bytes(b"b")
 
@@ -238,14 +433,14 @@ class RendererAndScoringTest(unittest.TestCase):
             )
 
             (asset / "mats" / "part.mtl").write_text(
-                "map_Kd -s 1 1 ../textures/nested/diff.png\nbump ../../outside.png\n",
+                "map_Kd -s 1 1 ../textures/nested/diff.png\nmap_Bump -bm 0.5 ../textures/my bump.png\nbump ../../outside.png\n",
                 encoding="utf-8",
             )
             obj = asset / "part.obj"
             obj.write_text("mtllib mats/part.mtl\n", encoding="utf-8")
             self.assertEqual(
                 [p.relative_to(asset).as_posix() for p in mesh_sidecar_paths(obj)],
-                ["mats/part.mtl", "textures/nested/diff.png"],
+                ["mats/part.mtl", "textures/my bump.png", "textures/nested/diff.png"],
             )
 
     def test_sidecar_symlink_security_resolver_namespace_and_cache_guards(self) -> None:
@@ -387,13 +582,17 @@ class EndToEndPass2RefinementTest(unittest.TestCase):
         self.assertTrue(detector.evict_template_bank("demo:1"))
         self.assertFalse(detector.evict_template_bank("demo:1"))
 
-        # set_image failure clears original_height/original_width/scene_token too.
-        failing_state = dict(state)
-        proposer.propose_boxes = lambda im, **kw: (_ for _ in ()).throw(RuntimeError("boom"))
-        with self.assertRaisesRegex(RuntimeError, "boom"):
-            detector.set_image(rgb, state=failing_state)
-        for key in ("original_height", "original_width", "scene_token", "backbone_out", "scene_proposals"):
-            self.assertNotIn(key, failing_state)
+        # set_image failure in either stage clears original_height/original_width/scene_token too.
+        def _boom(*_a: object, **_kw: object) -> None:
+            raise RuntimeError("boom")
+
+        for owner, attr in ((proposer, "propose_boxes"), (mask_gen, "encode_image")):
+            failing_state = dict(state)
+            setattr(owner, attr, _boom)
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                detector.set_image(rgb, state=failing_state)
+            for key in ("original_height", "original_width", "scene_token", "backbone_out", "scene_proposals"):
+                self.assertNotIn(key, failing_state)
 
     def test_backward_compatible_with_plain_sam3_processor(self) -> None:
         h, w = 64, 64
