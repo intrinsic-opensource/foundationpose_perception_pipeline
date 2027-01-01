@@ -31,8 +31,8 @@ loading a model.
 ## Stage flow
 
 Per scene the pipeline predicts depth from the stereo pair, encodes the scene with the active
-`DetectionBackend` (`cad_prompted` by default — CAD-prompted Grounding-DINO + SAM 2.1 + DINOv2 — or
-`sam3` via the `text_prompted` preset), generates proposals per target, registers each proposal with
+`DetectionBackend` (`sam3` via the default `text_prompted` preset, or the optional `cad_prompted`
+preset using CAD-prompted Grounding-DINO + SAM 2.1 + DINOv2), generates proposals per target, registers each proposal with
 FoundationPose, optionally refines and reranks the proposal set, and scores everything against
 occlusion-aware ground truth.
 
@@ -40,7 +40,7 @@ occlusion-aware ground truth.
 RGB + stereo pair ──► depth (predicted)
                           │
                           ▼
-        detector scene encode (Grounding-DINO + SAM 2.1 + DINOv2 [default] or SAM3)
+        detector scene encode (SAM3 [default] or Grounding-DINO + SAM 2.1 + DINOv2)
                           │
                           ▼
         target proposals (CAD-matched or text-prompted) ──► FoundationPose
@@ -55,15 +55,15 @@ Depth always runs first because `infer.py` derives `depth_image_size` from `dept
 passes it to `pose_estimator.begin_scene(image, depth_image_size, depth_m=..., camera_matrix=...)`.
 The two shipped backends use depth differently:
 
-- **`cad_prompted` (default):** inspired by NOCTIS (`arXiv:2507.01463`), runs BERT-free
+- **`sam3` (default, `text_prompted` preset):** sees depth only through its **shape**, never its
+  values. The vision encoder resizes RGB to 1008×1008 and decoded masks return at the scene state's
+  resolution, so a changed depth shape can change image resampling.
+- **`cad_prompted` (optional):** inspired by NOCTIS (`arXiv:2507.01463`), runs BERT-free
   Grounding-DINO Swin-B (frozen `"objects."` prompt at 800×1066, `box_thresh=0.15`) to propose
   class-agnostic boxes once per scene, decodes masks in one batched SAM 2.1-L call (channel 0),
   and scores proposals against rendered CAD templates with DINOv2-L appearance features (matched on
   GPU via a TensorRT FP16 gather+matmul+max engine) plus 3D depth/scale consistency (using
   `depth_m` and `camera_matrix`) and 2D shape consistency.
-- **`sam3`:** sees depth only through its **shape**, never its values. The vision encoder resizes
-  RGB to 1008×1008 and decoded masks return at the scene state's resolution, so a changed depth
-  shape can change image resampling.
 
 Both bracketed stages are **on by default**: refinement defaults to `replace_mid_nms06` and
 proposal selection to `soft_global_v1`, which is the configuration every measured value in
@@ -138,8 +138,8 @@ pipeline/
       grounding_dino/          BERT-free Grounding-DINO TensorRT box proposer (frozen "objects.")
       sam2/                    SAM 2.1 TensorRT backend (encoder, 4-ch decoder, box proposals)
       dinov2/                  DINOv2 TensorRT visual descriptor backend (CLS + patch tokens)
-      cad_prompted/            CAD-prompted detector: templates, renderer, GPU patch matcher, scoring, backend reg.
-      sam3/                    optional SAM3 backend: tokenizer, TRT processor, backend reg.
+      cad_prompted/            optional CAD-prompted detector: templates, renderer, GPU patch matcher, scoring, backend reg.
+      sam3/                    SAM3 backend: tokenizer, TRT processor, backend reg.
       engine.py                one target: proposals -> poses -> refinement -> selection
       detect.py                DetectionBackend registry + SceneDetector protocol + CLI dispatch
       pose.py                  FoundationPose over a set of proposal masks
@@ -206,8 +206,8 @@ any unsanctioned cross-module duplicate definition.
 FoundationStereo, Grounding-DINO, SAM 2.1, DINOv2, and SAM3 all use native TensorRT Python bindings plus
 `cuda.bindings.runtime`. FoundationPose uses its SDK Python bindings and TensorRT runtime.
 
-Export-only upstream packages (`sam2` + `transformers` for the default `cad_prompted` backend,
-or the gated `sam3` checkout for the optional `sam3` backend) are needed only for ONNX export.
+Export-only upstream packages (the gated `sam3` checkout for the default `text_prompted` preset, or
+`sam2` + `transformers` for the optional `cad_prompted` preset) are needed only for ONNX export.
 Runtime loads ONNX and compiles on a cache miss, or loads compatible supplied plans. For `sam3`,
 the NumPy BPE tokenizer uses the vocabulary copied during export, with Unicode-aware `regex`
 splitting, and reproduces upstream's text cleaning exactly -- `ftfy` repair, double HTML unescape,
@@ -223,9 +223,9 @@ the conventional filenames and derives `engine_cache/` and `template_cache/` ben
 
 ```text
 <models_dir>/*.onnx
-<models_dir>/bpe_simple_vocab_16e6.txt.gz   (optional, sam3 only)
+<models_dir>/bpe_simple_vocab_16e6.txt.gz   (sam3, default text_prompted preset)
 <models_dir>/engine_cache/*.plan
-<models_dir>/template_cache/*.npz           (cad_prompted CAD template banks)
+<models_dir>/template_cache/*.npz           (optional cad_prompted CAD template banks)
 ```
 
 An explicit stereo model path wins. Otherwise a conventional named plan wins over its ONNX.
@@ -255,8 +255,8 @@ height is cropped from the bottom, with a warning naming the rows lost.
 
 `cad_prompted` exports four graphs: a static 800×1066 BERT-free Grounding-DINO box proposer
 (frozen `"objects."` prompt), a static batch-one SAM 2.1 image encoder (1024×1024), a
-dynamic-batch SAM 2.1 4-channel mask decoder (channel 0 for batched box proposals and Pass 2 box
-refinement), and a dynamic-batch DINOv2 ViT/14 encoder (224×224 RGB crops → L2-normalized CLS and
+dynamic-batch SAM 2.1 4-channel mask decoder (channel 0 for Pass 1 batched box proposals, and all
+four valid channels with channel 0 first for Pass 2 box refinement), and a dynamic-batch DINOv2 ViT/14 encoder (224×224 RGB crops → L2-normalized CLS and
 patch tokens). All four default to FP16 TensorRT plans (`grounding_dino_base`, `sam21_large_*`, and
 `dinov2_vitl14`). `TrtPatchMatcher` also compiles and caches a tiny (~113 KB) TensorRT engine in
 `engine_cache/` for bidirectional patch-level similarity on GPU (FP32 inputs, FP16 compute, with a
@@ -431,13 +431,13 @@ optional adaptive 3D pose NMS (`--pose-nms-mm`, deduplicating kept poses of the 
 `detection.presets` carries its own matched formula, cutoff, and pose-NMS radius:
 
 ```text
-# cad_prompted (default)
-R  =  2 * sam_score  +  4 * render_mask_iou  +  1 * render_box_iou  -  fp_score / 30
-R >= 4.35                    # --rerank-cutoff, pose_nms_mm = 10.0
-
-# text_prompted (sam3 backend)
+# text_prompted (default, sam3 backend)
 R  =  2 * sam_score  +  4 * render_mask_iou  +  1 * render_box_iou  -  fp_score / 100
 R >= 4.19446449798917        # --rerank-cutoff, pose_nms_mm = 0.0
+
+# cad_prompted (optional)
+R  =  2 * sam_score  +  4 * render_mask_iou  +  1 * render_box_iou  -  fp_score / 30
+R >= 4.35                    # --rerank-cutoff, pose_nms_mm = 10.0
 ```
 
 - `sam_score` — detector proposal confidence (CAD match score for `cad_prompted`, or SAM3 text confidence).
@@ -502,9 +502,9 @@ All from `config/defaults.yaml`; every one is overridable per dataset via a prof
 | Setting | Default |
 |---|---|
 | Frame used per scene | `rgb/000000.png` |
-| Detection preset | `cad_prompted` (Grounding-DINO-B + SAM 2.1-L + DINOv2-L/14, FP16 TRT); also `text_prompted`, `auto` |
-| Detector confidence threshold | `0.35` (`cad_prompted`, `gdino_box_thresh=0.15`); `0.2` (`text_prompted`) |
-| 3D pose NMS radius | `10.0` mm (`cad_prompted`); `0.0` mm (`text_prompted`) |
+| Detection preset | `text_prompted` (SAM3, FP32 TRT); also `cad_prompted`, `auto` |
+| Detector confidence threshold | `0.2` (`text_prompted`); `0.35` (`cad_prompted`, `gdino_box_thresh=0.15`) |
+| 3D pose NMS radius | `0.0` mm (`text_prompted`); `10.0` mm (`cad_prompted`) |
 | Depth source | `foundationstereo` |
 | GT min visible fraction | `0.1` (BOP convention) |
 | Pose visibility bands | `[0.0, 0.9]` |

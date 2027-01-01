@@ -21,11 +21,15 @@ from unittest.mock import patch
 import numpy as np
 
 from foundationpose_perception_pipeline.config import (
+    DEFAULT_CUTOFFS,
+    DEFAULT_RERANK_CUTOFF,
     ConfigError,
+    DetectionSettings,
     _reject_unknown_overrides,
     load_settings,
     preparse_config,
 )
+from foundationpose_perception_pipeline.inference import detect as detect_mod
 from foundationpose_perception_pipeline.inference.cad_prompted.backend import CadPromptedConfig
 from foundationpose_perception_pipeline.inference.config import (
     DetectionConfig,
@@ -52,7 +56,8 @@ from foundationpose_perception_pipeline.inference.models import (
     Sam2Variant,
     SegmentationBackend,
 )
-from foundationpose_perception_pipeline.inference.select import select_proposals
+from foundationpose_perception_pipeline.inference.refine import apply_mask_nms_with_indices
+from foundationpose_perception_pipeline.inference.select import apply_pose_nms, select_proposals
 from foundationpose_perception_pipeline.pose import PoseFilterResult
 
 
@@ -79,19 +84,30 @@ class ConfigAndBackendTest(unittest.TestCase):
             prof.write_text("dataset:\n  name: demo\n  root: .\n", encoding="utf-8")
             load_settings.cache_clear()
             s_def = load_settings(prof)
-            self.assertEqual(s_def.detection.preset, DetectionPreset.CAD_PROMPTED)
-            self.assertAlmostEqual(s_def.rerank.cutoff, 4.35)
-            self.assertAlmostEqual(s_def.rerank.pose_nms_mm, 10.0)
-            self.assertIn("fp_score / 30", s_def.rerank.formula)
+            self.assertEqual(s_def.detection.preset, DetectionPreset.TEXT_PROMPTED)
+            self.assertEqual(DetectionSettings(0.2).preset, DetectionPreset.TEXT_PROMPTED)
+            self.assertEqual(DetectionConfig(confidence_threshold=0.2).backend, SegmentationBackend.SAM3)
+            self.assertAlmostEqual(s_def.rerank.cutoff, 4.19446449798917)
+            self.assertAlmostEqual(s_def.rerank.pose_nms_mm, 0.0)
+            self.assertIn("fp_score / 100", s_def.rerank.formula)
+            self.assertIn(4.35, DEFAULT_CUTOFFS)
+            self.assertTrue({4.19446449798917, 4.35} <= set(s_def.validation.cutoffs))
 
-            prof_txt = Path(td) / "prof_txt.yaml"
-            prof_txt.write_text("dataset:\n  name: demo\n  root: .\noverrides:\n  detection:\n    preset: text_prompted\n", encoding="utf-8")
+            prof_cad = Path(td) / "prof_cad.yaml"
+            prof_cad.write_text("dataset:\n  name: demo\n  root: .\noverrides:\n  detection:\n    preset: cad_prompted\n", encoding="utf-8")
             load_settings.cache_clear()
-            s_txt = load_settings(prof_txt)
-            self.assertEqual(s_txt.detection.preset, DetectionPreset.TEXT_PROMPTED)
-            self.assertAlmostEqual(s_txt.rerank.cutoff, 4.19446449798917)
-            self.assertAlmostEqual(s_txt.rerank.pose_nms_mm, 0.0)
-            self.assertIn("fp_score / 100", s_txt.rerank.formula)
+            s_cad = load_settings(prof_cad)
+            self.assertEqual(s_cad.detection.preset, DetectionPreset.CAD_PROMPTED)
+            self.assertAlmostEqual(s_cad.rerank.cutoff, 4.35)
+            self.assertAlmostEqual(s_cad.rerank.pose_nms_mm, 10.0)
+            self.assertIn("fp_score / 30", s_cad.rerank.formula)
+
+            for bad in ("top_m_views: 2.9", "max_cached_banks: true", "crop_padding: true"):
+                prof_bad = Path(td) / "prof_bad.yaml"
+                prof_bad.write_text(f"dataset:\n  name: demo\n  root: .\noverrides:\n  cad_prompted:\n    {bad}\n", encoding="utf-8")
+                load_settings.cache_clear()
+                with self.assertRaises(ConfigError):
+                    load_settings(prof_bad)
 
     def test_backend_resolution_and_plan_overrides(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -119,6 +135,70 @@ class ConfigAndBackendTest(unittest.TestCase):
             (cache / "grounding_dino_base.plan").write_bytes(b"plan")
             self.assertEqual(missing_backend_files(SegmentationBackend.CAD_PROMPTED, root, options=opts), [])
 
+        # `auto` checks each candidate with that backend's own preset options and prefers cad_prompted.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for name in ("bpe_simple_vocab_16e6.txt.gz", "sam3_vision_encoder.onnx", "sam3_text_encoder.onnx", "sam3_mask_decoder.onnx"):
+                (root / name).write_bytes(b"ok")
+            for name in ("grounding_dino_tiny", "sam21_tiny_image_encoder", "sam21_tiny_mask_decoder", "dinov2_vits14"):
+                (root / f"{name}.onnx").write_bytes(b"ok")
+            presets = {
+                "text_prompted": {"backend": "sam3", "trt_precision": "fp32"},
+                "cad_prompted": {"backend": "cad_prompted", "gdino_variant": "tiny", "sam2_variant": "tiny", "dinov2_variant": "small"},
+            }
+            self.assertEqual(
+                resolve_detection_backend(SegmentationBackend.AUTO, default_models_dir=root, presets=presets, options={})[0],
+                SegmentationBackend.CAD_PROMPTED.value,
+            )
+            self.assertEqual(
+                resolve_detection_backend(
+                    SegmentationBackend.AUTO, default_models_dir=root, presets=presets, options={"sam2_variant": "large"}
+                )[0],
+                SegmentationBackend.SAM3.value,
+            )
+
+        # Failed built-in backend import leaves _BUILTINS_LOADED[0] False so a retry succeeds.
+        import builtins
+
+        real_import = builtins.__import__
+
+        def _fail_sam3(name: str, *args: object, **kwargs: object) -> object:
+            if name == "foundationpose_perception_pipeline.inference.sam3":
+                raise ImportError("transient sam3")
+            return real_import(name, *args, **kwargs)
+
+        with patch.object(detect_mod, "_BUILTINS_LOADED", [False]):
+            with patch.object(builtins, "__import__", side_effect=_fail_sam3), self.assertRaises(ImportError):
+                detect_mod._ensure_builtin_backends()
+            self.assertFalse(detect_mod._BUILTINS_LOADED[0])
+            detect_mod._ensure_builtin_backends()
+            self.assertTrue(detect_mod._BUILTINS_LOADED[0])
+
+    def test_selection_defaults_and_tight_mask_nms(self) -> None:
+        sel = SelectionConfig(policy="soft_global_v1", cutoff=4.0)
+        self.assertEqual((sel.fp_score_divisor, sel.pose_nms_mm), (100.0, 0.0))
+        ns = SimpleNamespace(
+            proposal_selection_policy="soft_global_v1",
+            rerank_cutoff=4.0,
+            rerank_weight_sam_score=2.0,
+            rerank_weight_render_mask_iou=4.0,
+            rerank_weight_render_box_iou=1.0,
+            rerank_fp_score_divisor=100.0,
+        )
+        self.assertEqual(SelectionConfig.from_args(ns).pose_nms_mm, 0.0)
+
+        masks = np.zeros((3, 40, 40), dtype=bool)
+        masks[:2, 10:30, 10:30] = True
+        masks[2, 0:5, 0:5] = True
+        for bad in ([35.0, 35.0, 39.0, 39.0], [float("nan")] * 4, [10.0, 10.0, 10.0, 30.0]):
+            keep, *_ = apply_mask_nms_with_indices(
+                boxes=np.array([[10.0, 10.0, 30.0, 30.0], bad, [0.0, 0.0, 5.0, 5.0]]),
+                masks=masks,
+                scores=np.array([0.9, 0.8, 0.7]),
+                threshold=0.6,
+            )
+            self.assertEqual(keep, [0, 2])
+
     def test_adaptive_3d_pose_nms(self) -> None:
         def _res(idx: int, tx_m: float) -> PoseFilterResult:
             return PoseFilterResult(idx, False, -30.0, 0.01, 0.9, 0.9, [1, 0, 0, tx_m, 0, 1, 0, 0.0, 0, 0, 1, 0.8, 0, 0, 0, 1], [0.0, 0.0, 10.0, 10.0], None)
@@ -132,6 +212,17 @@ class ConfigAndBackendTest(unittest.TestCase):
         self.assertEqual(kept, [0, 2])
         self.assertAlmostEqual(summary["effective_pose_nms_mm"], 6.0)
         self.assertTrue(rows[1].get("suppressed_by_pose_nms"))
+
+        # Finite scores below -1e9 rank strictly ahead of None and NaN.
+        raw_rows = [{"rerank_score": None}, {"rerank_score": float("nan")}, {"rerank_score": -1e12}]
+        surviving, _ = apply_pose_nms(
+            [0, 1, 2],
+            raw_rows,
+            [_res(0, 0.0), _res(1, 0.0), _res(2, 0.0)],
+            pose_nms_mm=10.0,
+            mesh_extents_mm=(12.0, 40.0, 60.0),
+        )
+        self.assertEqual(surviving, [2])
 
     def test_detection_cli_flags_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -236,10 +327,10 @@ class ConfigAndBackendTest(unittest.TestCase):
             )
             load_settings.cache_clear()
             s_leak = load_settings(prof)
-            self.assertAlmostEqual(effective_preset_defaults(s_leak, [])[1]["confidence_threshold"], 0.35)
+            self.assertAlmostEqual(effective_preset_defaults(s_leak, [])[1]["confidence_threshold"], 0.77)
             self.assertAlmostEqual(
-                effective_preset_defaults(s_leak, ["--detection-preset", "text_prompted"])[1]["confidence_threshold"],
-                0.77,
+                effective_preset_defaults(s_leak, ["--detection-preset", "cad_prompted"])[1]["confidence_threshold"],
+                0.35,
             )
 
     def test_lazy_imports_without_gpu_or_tokenizer_deps(self) -> None:
@@ -274,9 +365,9 @@ class ConfigAndBackendTest(unittest.TestCase):
             def infer(self, feed: dict) -> dict[str, np.ndarray]:
                 captured["shape"] = feed["pixel_values"].shape
                 return {
-                    "scores": np.array([[0.10, 0.40, 0.85, float("nan")]], dtype=np.float32),
+                    "scores": np.array([[0.10, 0.40, 0.85, float("nan"), 0.90]], dtype=np.float32),
                     "pred_boxes": np.array(
-                        [[[0.5, 0.5, 0.2, 0.2], [0.25, 0.5, 0.5, 0.5], [0.95, 0.95, 0.4, 0.4], [0.5, 0.5, 0.2, 0.2]]],
+                        [[[0.5, 0.5, 0.2, 0.2], [0.25, 0.5, 0.5, 0.5], [0.95, 0.95, 0.4, 0.4], [0.5, 0.5, 0.2, 0.2], [0.5, 0.5, float("inf"), 0.5]]],
                         dtype=np.float32,
                     ),
                 }
@@ -354,22 +445,50 @@ class ConfigAndBackendTest(unittest.TestCase):
                 patch.object(eval_mod, "settings_from_argv", return_value=fake_settings),
                 patch.object(eval_mod, "render_target_gt", return_value=([], np.zeros((0, 16, 16), bool), np.zeros((0, 4)), np.eye(3), [])),
                 patch.object(eval_mod, "score_matched_poses", return_value=[]),
-                patch.object(eval_mod, "write_pipeline_outputs", return_value=fake_summary),
+                patch.object(eval_mod, "write_pipeline_outputs", return_value=fake_summary) as write_mock,
             ):
                 eval_mod.run_evaluation(args)
                 row_nms = json.loads((run_dir / "evaluations.jsonl").read_text(encoding="utf-8").splitlines()[0])
                 self.assertEqual(row_nms["scored_kept_indices"], [0, 2])
+                cfg_arg = write_mock.call_args.kwargs.get("config") or write_mock.call_args.args[0]
+                self.assertAlmostEqual(cfg_arg.confidence_threshold, 0.35)
 
+                (run_dir / "inference_config.json").write_text(
+                    json.dumps({"confidence_threshold": None, "pose_nms_mm": 10.0}),
+                    encoding="utf-8",
+                )
                 args.pose_nms_mm = 0.0
                 eval_mod.run_evaluation(args)
                 row_off = json.loads((run_dir / "evaluations.jsonl").read_text(encoding="utf-8").splitlines()[0])
                 self.assertEqual(row_off["scored_kept_indices"], [0, 1, 2])
+                cfg_arg2 = write_mock.call_args.kwargs.get("config") or write_mock.call_args.args[0]
+                self.assertAlmostEqual(cfg_arg2.confidence_threshold, 0.35)
 
     def test_run_batch_eval_forwards_config_and_handles_auto_flags(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]
         if str(repo_root / "script") not in sys.path:
             sys.path.insert(0, str(repo_root / "script"))
+        import ast
+
         import run_batch_eval as batch_mod
+
+        with (
+            patch.object(sys, "argv", ["run_batch_eval.py", "--config", "tless", "--detection-pre", "cad_prompted"]),
+            patch.object(sys, "stderr"),
+            self.assertRaises(SystemExit),
+        ):
+            batch_mod.parse_args()
+        for script_name in ("infer.py", "run_pipeline.py", "run_batch_eval.py"):
+            tree = ast.parse((repo_root / "script" / script_name).read_text(encoding="utf-8"))
+            parse_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "parse_args")
+            calls = [
+                n for n in ast.walk(parse_fn)
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "ArgumentParser"
+            ]
+            self.assertTrue(
+                calls and any(kw.arg == "allow_abbrev" and isinstance(kw.value, ast.Constant) and kw.value.value is False for c in calls for kw in c.keywords),
+                msg=f"{script_name} parse_args() must pass allow_abbrev=False",
+            )
 
         seen_cmds: list[list[str]] = []
 
@@ -403,6 +522,42 @@ class ConfigAndBackendTest(unittest.TestCase):
         self.assertIn("--pose-nms-mm", seen_cmds[1])
         self.assertIn("--confidence-threshold", seen_cmds[2])
         self.assertIn("--pose-nms-mm", seen_cmds[2])
+
+    def test_sweep_applies_recorded_pose_nms_and_cutoff(self) -> None:
+        tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import sweep_rerank_cutoff as sweep
+
+        def _pose(tx: float) -> list[float]:
+            return [1, 0, 0, tx, 0, 1, 0, 0.0, 0, 0, 1, 0.5, 0, 0, 0, 1]
+
+        rec = {
+            "obj_id": 1,
+            "scene_id": 0,
+            "pose_input_boxes_xyxy": [[0, 0, 16, 16]] * 3,
+            "proposals": [
+                {"pose_input_index": i, "rerank_score": s, "pose_row_major": _pose(x)}
+                for i, (s, x) in enumerate(((6.0, 0.0), (5.0, 0.003), (5.5, 0.020)))
+            ],
+        }
+        verts = np.array([[0.0, 0.0, 0.0], [12.0, 40.0, 60.0]])
+        with tempfile.TemporaryDirectory() as td:
+            run = Path(td) / "ds"
+            run.mkdir()
+            (run / "predictions.jsonl").write_text(json.dumps(rec) + "\n", encoding="utf-8")
+            args = SimpleNamespace(results_root=Path(td), dataset_root=Path(td), models_subdir="models", cutoffs=[4.35], iou_threshold=0.5)
+            with (
+                patch.object(sweep, "read_binary_little_endian_ply", return_value=(verts, np.zeros((0, 3)))),
+                patch.object(sweep, "gt_boxes_for_scene", return_value=np.array([[0.0, 0.0, 16.0, 16.0]])),
+            ):
+                self.assertEqual(sweep.recorded_selection(run), (DEFAULT_RERANK_CUTOFF, 0.0))
+                self.assertEqual(sweep.sweep_dataset("ds", args)["rows"][0]["predictions"], 3)
+                (run / "inference_config.json").write_text("[]", encoding="utf-8")
+                self.assertEqual(sweep.recorded_selection(run), (DEFAULT_RERANK_CUTOFF, 0.0))
+                (run / "inference_config.json").write_text(json.dumps({"rerank_cutoff": 5.3, "pose_nms_mm": 10.0}), encoding="utf-8")
+                self.assertEqual(sweep.recorded_selection(run), (5.3, 10.0))
+                self.assertEqual(sweep.sweep_dataset("ds", args)["rows"][0]["predictions"], 2)
 
 
 if __name__ == "__main__":

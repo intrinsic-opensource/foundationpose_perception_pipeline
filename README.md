@@ -3,9 +3,9 @@
 depth → segmentation (Grounding-DINO + SAM 2.1 + DINOv2 or SAM3) → FoundationPose evaluation on BOP-format datasets.
 
 Per scene the pipeline predicts depth from the stereo pair, generates target proposals with the
-active `DetectionBackend` (by default `cad_prompted`, a CAD-prompted Grounding-DINO + SAM 2.1 +
-DINOv2 backend with Apache-2.0 weights; or `sam3` via `--detection-preset text_prompted` for
-text-prompted segmentation), registers each proposal with
+active `DetectionBackend` (by default `text_prompted`, using SAM3 for text-prompted segmentation; or
+the optional `cad_prompted` backend via `--detection-preset cad_prompted`, using Apache-2.0
+Grounding-DINO + SAM 2.1 + DINOv2), registers each proposal with
 FoundationPose, optionally refines and reranks the proposal set, and scores everything against
 occlusion-aware ground truth. Depth runs first — see [ARCHITECTURE.md](ARCHITECTURE.md) for the
 call sequence.
@@ -64,11 +64,11 @@ Expected checkout layout — the default config paths assume it:
 <parent>/
   pipeline/            this repo
     .venv/                   Python 3.12
-  sam3/                optional export-only source checkout (only for --detection-preset text_prompted)
+  sam3/                export-only source checkout (for the default text_prompted preset)
   foundation-pose-inference-library/
   models/              configurable ONNX/vocabulary directory, not a checkout
     engine_cache/      stereo and detector TensorRT plans
-    template_cache/    cached CAD template banks (.npz) for cad_prompted
+    template_cache/    cached CAD template banks (.npz) for the optional cad_prompted preset
   <your datasets>/     wherever you like; `dataset.root` in the profile points at it (§5)
 ```
 
@@ -120,11 +120,11 @@ package is already installed, so this only bites a **fresh** one — which is wh
 machines and not the author's. The symptom is `ModuleNotFoundError: No module named
 'pkg_resources'` from `sam3/model_builder.py`.
 
-### 2.2 SAM3 source and checkpoint (optional, export only)
+### 2.2 SAM3 source and checkpoint (export only)
 
-Skip this section if you only use the default CAD-prompted `cad_prompted` preset (Apache-2.0
-Grounding-DINO + SAM 2.1 + DINOv2, see [§2.5](#25-export-segmentation-models)). Install the sibling SAM3 checkout
-only if you need to export the optional `text_prompted` preset (SAM3):
+Required for exporting the default `text_prompted` preset (SAM3). Skip this section only if you run
+the optional `cad_prompted` preset exclusively (Apache-2.0 Grounding-DINO + SAM 2.1 + DINOv2, see
+[§2.5](#25-export-segmentation-models)):
 
 ```bash
 cd ..
@@ -278,20 +278,31 @@ needed **only for ONNX export**. Install the optional `export` extra (`onnx`, re
 uv sync --inexact --extra export
 ```
 
-#### Default: Grounding-DINO + SAM 2.1 + DINOv2 (`cad_prompted`, Apache-2.0)
+#### Default: SAM3 (`text_prompted` preset, `sam3` backend)
+
+The checkout/checkpoint in §2.2 are needed for export, not TensorRT inference. With `--extra export`
+installed (keeping the editable `sam3` checkout via `--inexact`), export into the configured model
+directory:
+
+```bash
+python tools/export_sam3_to_onnx.py --config <profile> --checkpoint /path/to/sam3.pt
+```
+
+#### Optional: Grounding-DINO + SAM 2.1 + DINOv2 (`cad_prompted`, Apache-2.0)
 
 No gated checkpoint or Hugging Face login is required. Install the export-only upstream packages
-(preferably in a separate venv, or with `--no-deps` so `numpy`/`torch` pins stay intact):
+(preferably in a separate venv so `numpy`/`torch` pins stay intact, passing `"numpy>=1.26,<2"` to
+match `pyproject.toml`):
 
 ```bash
 SAM2_BUILD_CUDA=0 uv pip install --no-build-isolation --no-deps \
   "git+https://github.com/facebookresearch/sam2.git@2b90b9f5ceec907a1c18123530e92e794ad901a4"
-uv pip install hydra-core iopath transformers
+uv pip install hydra-core iopath transformers "numpy>=1.26,<2"
 ```
 
-Export the default `base` / `large` variants into the configured `models_dir` (pass `--output-dir`
-to override, `--variant tiny` / `--variant small` for the lighter variants, or `--verify` to check
-numerical parity against PyTorch with `onnxruntime`):
+Export the `base` / `large` variants used by the `cad_prompted` preset into the configured
+`models_dir` (pass `--output-dir` to override, `--variant tiny` / `--variant small` for the lighter
+variants, or `--verify` to check numerical parity against PyTorch with `onnxruntime`):
 
 ```bash
 python tools/export_grounding_dino_to_onnx.py --config <profile> --variant base
@@ -303,25 +314,17 @@ This writes four ONNX files (all Apache-2.0, no gated checkpoints):
 
 - `grounding_dino_base.onnx` (static 800×1066 BERT-free Grounding-DINO Swin-B with a frozen `"objects."` prompt; ~508 MB)
 - `sam21_large_image_encoder.onnx` (static batch-one 1024×1024 encoder)
-- `sam21_large_mask_decoder.onnx` (dynamic-batch 4-channel mask decoder shared by batched box proposals and Pass 2 refinement on channel 0)
+- `sam21_large_mask_decoder.onnx` (dynamic-batch 4-channel mask decoder; Pass 1 batched box proposals use channel 0, and Pass 2 box refinement decodes and evaluates all four valid channels with channel 0 first)
 - `dinov2_vitl14.onnx` (dynamic-batch 224×224 descriptor emitting L2-normalized CLS and patch tokens)
 
 No separate compile step is required: TensorRT builds and caches FP16 plans under
-`<models_dir>/engine_cache/` on first use. For textured or vertex-colored CAD meshes (`.glb`,
-`.gltf`, `.obj`, or textured `.ply`), optionally install `trimesh` at runtime
-(`uv pip install --no-deps trimesh`, or `uv pip install trimesh` while preserving `numpy<2`);
-without it, `cad_prompted` falls back to rendering untextured gray meshes from raw vertices and
-faces.
-
-#### Optional: SAM3 (`text_prompted` preset, `sam3` backend)
-
-The checkout/checkpoint in §2.2 are needed for export, not TensorRT inference. With `--extra export`
-installed (keeping the editable `sam3` checkout via `--inexact`), export into the configured model
-directory:
-
-```bash
-python tools/export_sam3_to_onnx.py --config <profile> --checkpoint /path/to/sam3.pt
-```
+`<models_dir>/engine_cache/` on first use. For textured or vertex-colored CAD meshes, optionally
+install `trimesh` at runtime (`uv pip install --no-deps trimesh`, or
+`uv pip install trimesh "numpy>=1.26,<2"`). Note that the default CLI scripts only read
+`obj_<id:06d>.ply` (matching FoundationPose's BOP layout); rendering `.glb`, `.gltf`, or `.obj`
+meshes requires passing `mesh_path` directly to `CadPromptedDetector.set_cad_prompt` or subclassing
+`PoseRenderer` to override both `mesh_path` and `mesh`. Without `trimesh`, `cad_prompted` falls back
+to rendering untextured gray meshes from raw vertices and faces.
 
 `--output-dir /path/to/models` overrides the export destination. If using that flag, configure
 the runtime to use the same directory. Export requires a CUDA device — upstream SAM3 (`96914d2`)
@@ -386,7 +389,7 @@ Both SAM3 and FoundationStereo follow `--device` (`cuda` or `cuda:N`); Foundatio
 In order, cheapest first — each is independent, and only the last one needs a dataset. A check
 that runs an engine may take a few minutes on first use if it must compile it.
 
-`tools/verify_sam3.py --sam3-models-dir /srv/perception/models` (only needed if using the optional `text_prompted` preset):
+`tools/verify_sam3.py --sam3-models-dir /srv/perception/models` (for the default `text_prompted` preset; skip if using only `cad_prompted`):
 
 ```bash
 python tools/verify_sam3.py --sam3-models-dir /srv/perception/models
@@ -511,20 +514,24 @@ because the usual cause is a commented-out parent leaving the line attached to t
 
 ### Switching segmentation backends
 
-The active detector is controlled by `detection.preset` (default: `cad_prompted`, Apache-2.0
-Grounding-DINO-B + SAM 2.1-L + DINOv2-L/14). Switching the preset automatically swaps both the backend and its
-matched rerank defaults (`fp_score / 30`, cutoff `4.35`, 3D pose NMS `10.0 mm` for
-`cad_prompted`; `fp_score / 100`, cutoff `4.1945`, 3D pose NMS `0.0 mm` for `text_prompted`):
+The active detector is controlled by `detection.preset` (default: `text_prompted`, SAM3). Switching
+the preset automatically swaps both the backend and its matched rerank defaults (`fp_score / 100`,
+cutoff `4.1945`, 3D pose NMS `0.0 mm` for `text_prompted`; `fp_score / 30`, cutoff `4.35`, 3D pose
+NMS `10.0 mm` for the optional `cad_prompted` preset using Apache-2.0 Grounding-DINO-B + SAM 2.1-L +
+DINOv2-L/14):
 
-- **Per run (CLI):** pass `--detection-preset cad_prompted`, `--detection-preset text_prompted`, or
+- **Per run (CLI):** pass `--detection-preset text_prompted`, `--detection-preset cad_prompted`, or
   `--detection-preset auto` (prefers `cad_prompted` when its files are staged, else `text_prompted`) to
   `script/run_pipeline.py`, `script/infer.py`, or `script/run_batch_eval.py`.
-- **Per dataset profile (YAML):** set `overrides.detection.preset: text_prompted` (or `cad_prompted` /
+- **Per dataset profile (YAML):** set `overrides.detection.preset: cad_prompted` (or `text_prompted` /
   `auto`) in `config/<dataset>.yaml`. Explicit `overrides.rerank` keys win over a profile's own
   `detection.preset`; passing a *different* `--detection-preset` on the CLI switches to that
-  preset's matched rerank defaults unless you also pass `--rerank-*` / `--pose-nms-mm`. (Note:
-  `config/tless.yaml` pins `preset: text_prompted` because its `overrides.rerank` formula was fitted for
-  SAM3; pass `--config tless_cad_prompted` to run T-LESS with CAD-prompted detection.)
+  preset's matched rerank defaults unless you also pass `--pose-nms-mm`, or (on `script/infer.py`
+  and `script/run_pipeline.py`) `--rerank-*`. (`script/run_batch_eval.py` forwards `--pose-nms-mm`
+  and takes rerank overrides from `overrides.rerank` in the profile.) Note: `config/tless.yaml` pins
+  `preset: text_prompted` because its `overrides.rerank` formula was fitted for SAM3; pass
+  `--config tless_cad_prompted --output-dir output/tless_cad_prompted` to run T-LESS with
+  CAD-prompted detection.
 - **Model directory overrides:** both presets share `models_dir` by default; pass
   `--cad-models-dir <dir>` to override only the Grounding-DINO + SAM 2.1 + DINOv2 directory, or
   `--sam3-models-dir <dir>` to override only SAM3's directory.
@@ -553,17 +560,17 @@ for SAM3; the stereo prebuild tool accepts `--models-dir`. There is no general
 ```text
 <models_dir>/
   deployable_foundation_stereo_s_dynamic_v2.0.onnx
-  # default `cad_prompted` preset (Grounding-DINO-B + SAM 2.1-L + DINOv2-L/14; use tiny/vits14 for smaller variant)
-  grounding_dino_base.onnx
-  sam21_large_image_encoder.onnx
-  sam21_large_mask_decoder.onnx
-  dinov2_vitl14.onnx
-  # optional `text_prompted` preset (SAM3)
+  # default `text_prompted` preset (SAM3)
   sam3_vision_encoder.onnx
   sam3_text_encoder.onnx
   sam3_mask_decoder.onnx
   sam3_box_decoder.onnx
   bpe_simple_vocab_16e6.txt.gz
+  # optional `cad_prompted` preset (Grounding-DINO-B + SAM 2.1-L + DINOv2-L/14; use tiny/vits14 for smaller variant)
+  grounding_dino_base.onnx
+  sam21_large_image_encoder.onnx
+  sam21_large_mask_decoder.onnx
+  dinov2_vitl14.onnx
   ... ONNX external weight files, at the relative locations recorded in each graph
   engine_cache/
     <model-stem>.plan                 optional user-supplied plan
@@ -774,6 +781,14 @@ python script/build_gt_cache.py --dataset tless
 python script/run_pipeline.py --dataset tless --max-scenes 2 --overwrite-results
 ```
 
+`--dataset tless` selects `config/tless.yaml` (`text_prompted`, which requires SAM3). If you skipped
+SAM3 setup to run the optional `cad_prompted` preset, pass `--config tless_cad_prompted` instead
+(with `--output-dir output/tless_cad_prompted` so it does not overwrite `output/tless`):
+
+```bash
+python script/run_pipeline.py --config tless_cad_prompted --dataset tless --output-dir output/tless_cad_prompted --max-scenes 2 --overwrite-results
+```
+
 ### What the adapter decides, and why it is not a default you can ignore
 
 T-LESS is a single-camera dataset, and this is a stereo pipeline. What makes the conversion
@@ -828,8 +843,8 @@ cuDNN from the wheels above, and a foreign copy on the path is what makes it die
 |---|---|
 | Precompute GT cache | `python script/build_gt_cache.py --dataset <name>` (or `--config <name> --all`) |
 | Single dataset, end to end | `python script/run_pipeline.py --dataset <name> --overwrite-results` |
-| Switch to text-prompted (SAM3) | `... --detection-preset text_prompted` |
-| Switch to CAD-prompted (default) | `... --detection-preset cad_prompted` |
+| Switch to text-prompted (default, SAM3) | `... --detection-preset text_prompted` |
+| Switch to CAD-prompted (optional) | `... --detection-preset cad_prompted` |
 | Auto-detect staged models | `... --detection-preset auto` |
 | Override the configured stereo model | `... --foundation-stereo-model <path>.engine --depth-backend commercial` |
 | Without reranking | `... --proposal-selection-policy all` |
@@ -898,10 +913,10 @@ not make its published checkpoints Apache-2.0.
 | Component | Code | Weights / checkpoint |
 |---|---|---|
 | FoundationPose Inference Library | Apache-2.0, public on [GitHub](https://github.com/nvidia-isaac/foundation-pose-inference-library) | separate Hugging Face artifact — the [model page](https://huggingface.co/nvidia/foundationpose)'s terms, **not** Apache-2.0 |
-| Grounding-DINO (default `cad_prompted`) | Apache-2.0, Hugging Face `transformers` (export only; BERT stripped at export) | Apache-2.0, public on Hugging Face ([`IDEA-Research/grounding-dino-base`](https://huggingface.co/IDEA-Research/grounding-dino-base), [`IDEA-Research/grounding-dino-tiny`](https://huggingface.co/IDEA-Research/grounding-dino-tiny)) |
-| SAM 2.1 (default `cad_prompted`) | Apache-2.0, public on [GitHub](https://github.com/facebookresearch/sam2) (export only) | Apache-2.0, public checkpoints (`sam2.1_hiera_large.pt`, `sam2.1_hiera_tiny.pt`) |
-| DINOv2 (default `cad_prompted`) | Apache-2.0, public on [GitHub](https://github.com/facebookresearch/dinov2) / Hugging Face `transformers` (export only) | Apache-2.0, public on Hugging Face ([`facebook/dinov2-large`](https://huggingface.co/facebook/dinov2-large), [`facebook/dinov2-small`](https://huggingface.co/facebook/dinov2-small)) |
-| SAM3 (optional `text_prompted` preset) | `LicenseRef-Meta-SAM` (Meta's custom SAM License, not OSI-approved) | same license, and the checkpoint is **gated** — request access at <https://huggingface.co/facebook/sam3> |
+| SAM3 (default `text_prompted` preset) | `LicenseRef-Meta-SAM` (Meta's custom SAM License, not OSI-approved) | same license, and the checkpoint is **gated**; request access at <https://huggingface.co/facebook/sam3> |
+| Grounding-DINO (optional `cad_prompted`) | Apache-2.0, Hugging Face `transformers` (export only; BERT stripped at export) | Apache-2.0, public on Hugging Face ([`IDEA-Research/grounding-dino-base`](https://huggingface.co/IDEA-Research/grounding-dino-base), [`IDEA-Research/grounding-dino-tiny`](https://huggingface.co/IDEA-Research/grounding-dino-tiny)) |
+| SAM 2.1 (optional `cad_prompted`) | Apache-2.0, public on [GitHub](https://github.com/facebookresearch/sam2) (export only) | Apache-2.0, public checkpoints (`sam2.1_hiera_large.pt`, `sam2.1_hiera_tiny.pt`) |
+| DINOv2 (optional `cad_prompted`) | Apache-2.0, public on [GitHub](https://github.com/facebookresearch/dinov2) / Hugging Face `transformers` (export only) | Apache-2.0, public on Hugging Face ([`facebook/dinov2-large`](https://huggingface.co/facebook/dinov2-large), [`facebook/dinov2-small`](https://huggingface.co/facebook/dinov2-small)) |
 | FoundationStereo (TAO `deployable_*`) | executed as a TensorRT engine; no source is imported | separate Hugging Face artifact — the [model page](https://huggingface.co/nvidia/c-foundationstereo-s)'s terms |
 
 Three things to know before shipping anything built on this:
@@ -909,8 +924,9 @@ Three things to know before shipping anything built on this:
 - **The depth model is a Hugging Face artifact under the model page's terms.** Nothing here imports
   FoundationStereo's source: an engine is executed by TensorRT alone, so the obligation is the
   model's, not the code's. Read the model page before shipping anything built on it.
-- **The SAM3 checkpoint is gated and non-redistributable** — only needed if you select the optional
-  `text_prompted` preset. The default `cad_prompted` preset uses Apache-2.0 Grounding-DINO, SAM 2.1, and DINOv2 weights.
+- **The SAM3 checkpoint is gated and non-redistributable.** It is required for the default
+  `text_prompted` preset (every user must request access themselves). The optional `cad_prompted`
+  preset uses Apache-2.0 Grounding-DINO, SAM 2.1, and DINOv2 weights.
 - **An automated license scan of the pipeline venv will misreport SAM3.** Its package metadata
   advertises an `MIT License` classifier, while its `License` field and bundled `LICENSE` file
   both say `SAM License`. The `LICENSE` file governs.

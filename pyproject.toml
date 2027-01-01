@@ -63,10 +63,12 @@ dependencies = [
 #                   the sibling clone: `uv pip install -e ../sam3`. A bare `sam3` on PyPI is a
 #                   different package.
 # - FoundationPose  external checkout, injected via FOUNDATIONPOSE_ROOT / PYTHONPATH.
-# - trimesh         optional runtime dependency for loading textured/colored .glb/.gltf/.obj/.ply
-#                   CAD meshes in `cad_prompted` (install via `uv pip install --no-deps trimesh`,
-#                   or `uv pip install trimesh` while preserving the `numpy<2` pin). When absent, `cad_prompted` renders untextured gray meshes
-#                   from raw vertices/faces.
+# - trimesh         optional runtime dependency for loading textured/colored .ply (and
+#                   .glb/.gltf/.obj when passing mesh_path directly or overriding both
+#                   PoseRenderer.mesh_path and PoseRenderer.mesh; default CLI scripts read only
+#                   obj_<id>.ply) CAD meshes in `cad_prompted` (install via
+#                   `uv pip install --no-deps trimesh`, or `uv pip install trimesh "numpy>=1.26,<2"`).
+#                   When absent, `cad_prompted` renders untextured gray meshes from raw vertices/faces.
 #
 # CUDA-suffixed torch wheels are not on PyPI. The [tool.uv.index] block below points uv at the
 # cu130 index so `uv sync` resolves the +cu130 build matching TensorRT/FoundationPose CUDA 13

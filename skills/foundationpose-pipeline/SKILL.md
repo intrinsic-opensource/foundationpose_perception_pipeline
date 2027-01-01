@@ -11,8 +11,8 @@ metadata:
 
 ## Purpose
 
-Run depth, segmentation (`cad_prompted`: Grounding-DINO + SAM 2.1 + DINOv2 by default, or `sam3`
-text-prompted via `--detection-preset text_prompted`), and FoundationPose on BOP-format datasets using
+Run depth, segmentation (`text_prompted`: SAM3 by default, or optional `cad_prompted`:
+Grounding-DINO + SAM 2.1 + DINOv2 via `--detection-preset cad_prompted`), and FoundationPose on BOP-format datasets using
 native TensorRT engines. Adapt datasets, preserve run provenance, and interpret pose metrics.
 For missing dependencies or engine construction, use `foundationpose-setup` if installed,
 or the product checkout's README Install and Verify sections.
@@ -27,8 +27,8 @@ was requested and no checkout exists, obtain it from the URL above and complete 
 For advice or analysis of supplied artifacts, use those inputs without cloning or loading models.
 
 Execution requires the product's Python 3.12 venv, exported detector ONNX/plans for the active
-preset (`grounding_dino_base.onnx`, `sam21_large_{image_encoder,mask_decoder}.onnx`, and `dinov2_vitl14.onnx` for the default
-`cad_prompted` preset, or exported SAM3 ONNX/plans and BPE vocabulary for `--detection-preset text_prompted`),
+preset (exported SAM3 ONNX/plans and BPE vocabulary for the default `text_prompted` preset, or
+`grounding_dino_base.onnx`, `sam21_large_{image_encoder,mask_decoder}.onnx`, and `dinov2_vitl14.onnx` for `--detection-preset cad_prompted`),
 the built FoundationPose library, an adapted dataset, a FoundationStereo ONNX export or matching
 compiled TensorRT plan with its sidecar, and sufficient GPU memory. Read the checkout's README Configuration
 and Dataset adaptation sections for profile paths; read ARCHITECTURE.md Outputs for the matching
@@ -139,7 +139,7 @@ working-distance bounds, or adapted data. Resume a pose-only failure without ove
 depth. Working-distance bounds must be supplied together.
 
 Do not repeat tuned defaults from `config/defaults.yaml` on every command; use profile overrides
-for deliberate dataset-specific changes. Pass `--detection-preset text_prompted` (or `cad_prompted` /
+for deliberate dataset-specific changes. Pass `--detection-preset cad_prompted` (or `text_prompted` /
 `auto`) to switch segmentation backends together with their matched rerank defaults and 3D pose
 NMS. Rebuild the engine if `foundation_stereo_max_width` changes.
 

@@ -32,8 +32,8 @@ host CUDA toolkit / `nvcc` is needed now that `nvidia-tao-deploy` and `pycuda` a
 Start GPU sizing at 24 GB and measure the densest scene; 32 GB was tested. Budget depth-cache
 disk as roughly `width * height * 4 * 3` bytes per scene, plus predictions and models.
 
-Keep sibling directories for `foundation-pose-inference-library/`, `models/`, and (only if
-exporting the optional `text_prompted` preset) `sam3/` beside the product checkout. `models/` contains the deployable ONNX and engine, not FoundationStereo source.
+Keep sibling directories for `sam3/` (needed to export the default `text_prompted` preset; omit
+only if using `cad_prompted` exclusively), `foundation-pose-inference-library/`, and `models/` beside the product checkout. `models/` contains the deployable ONNX and engine, not FoundationStereo source.
 
 ## Instructions
 
@@ -47,12 +47,13 @@ exporting the optional `text_prompted` preset) `sam3/` beside the product checko
    and `cuda-bindings` are core dependencies); on an existing venv use `uv sync --inexact` to
    preserve out-of-band packages (editable `sam3` for export, `tensorrt-lean-cu13-libs` for box
    decoder plugin).
-3. **Export segmentation models.** The default `cad_prompted` preset uses Apache-2.0 Grounding-DINO-B,
-   SAM 2.1-L, and DINOv2-L/14 (no gated checkpoint): export with `tools/export_grounding_dino_to_onnx.py`,
-   `tools/export_sam2_to_onnx.py`, and `tools/export_dinov2_to_onnx.py` (see [installation](references/installation.md#segmentation-onnx-export)).
-   The optional SAM 3 repository (`96914d2`) is needed only for ONNX export; its checkpoint is gated
-   at Hugging Face. Export the four ONNX graphs and `bpe_simple_vocab_16e6.txt.gz` with
-   `tools/export_sam3_to_onnx.py` on a CUDA GPU. Request user action only if SAM3 access is missing.
+3. **Export segmentation models.** The default `text_prompted` preset uses SAM 3 (`96914d2`) for
+   ONNX export only; its checkpoint is gated at Hugging Face. Export the four ONNX graphs and
+   `bpe_simple_vocab_16e6.txt.gz` with `tools/export_sam3_to_onnx.py` on a CUDA GPU, and request user
+   action only if SAM3 access is missing. The optional `cad_prompted` preset uses Apache-2.0
+   Grounding-DINO-B, SAM 2.1-L, and DINOv2-L/14 (no gated checkpoint): export with
+   `tools/export_grounding_dino_to_onnx.py`, `tools/export_sam2_to_onnx.py`, and
+   `tools/export_dinov2_to_onnx.py` (see [installation](references/installation.md#segmentation-onnx-export)).
    FoundationPose and the documented FoundationStereo export are public Hugging Face downloads;
    credential hunting is not the first response to a network failure.
 4. **Prepare the depth engine.** Read [engine construction](references/engine.md). Use the
@@ -68,7 +69,7 @@ exporting the optional `text_prompted` preset) `sam3/` beside the product checko
    export FOUNDATIONPOSE_ROOT="$(realpath ../foundation-pose-inference-library)"
    PIPELINE_SITE="$(realpath .venv/lib/python3.12/site-packages)"
    export LD_LIBRARY_PATH="${PIPELINE_SITE}/tensorrt_libs:${PIPELINE_SITE}/nvidia/cu13/lib:${LD_LIBRARY_PATH:-}"
-   python tools/verify_sam3.py   # optional, only for the text_prompted preset
+   python tools/verify_sam3.py   # skip if using only the optional cad_prompted preset
    python tools/verify_foundationpose.py
    python tools/verify_foundationstereo.py --config <profile> --engine <engine-path>
    python test/check_engine_depth_smoke.py --config <profile> --engine <engine-path>

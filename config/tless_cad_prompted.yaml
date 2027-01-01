@@ -3,12 +3,15 @@
 # Keeps `config/tless.yaml` on `text_prompted` (with its SAM3-fitted negative `sam_score` rerank
 # override). Use this profile with:
 #
-#     ./.venv/bin/python script/run_pipeline.py --config tless_cad_prompted --dataset tless
+#     ./.venv/bin/python script/run_pipeline.py --config tless_cad_prompted --dataset tless --output-dir output/tless_cad_prompted
 #
-# Only the single rerank cutoff is adjusted from `defaults.yaml` (`4.35 -> 5.3`) to filter
-# cross-class proposals among T-LESS's 30 near-identical white electrical parts; the `cad_prompted`
-# formula (`2 * sam_score + 4 * render_mask_iou + 1 * render_box_iou - fp_score / 30`) and 10 mm
-# adaptive 3D pose NMS are unchanged.
+# Shares `output.root: ../output` with `config/tless.yaml`, so pass `--output-dir` to avoid
+# overwriting `output/tless`. Relative to the `cad_prompted` preset in `defaults.yaml`, this
+# profile selects `overrides.detection.preset: cad_prompted`, lowers `depth.min_working_distance_m`
+# from 0.55 to 0.45 (matching `config/tless.yaml`), and raises `rerank.cutoff` from 4.35 to 5.3 to
+# filter cross-class proposals among T-LESS's 30 near-identical white electrical parts; the
+# `cad_prompted` formula (`2 * sam_score + 4 * render_mask_iou + 1 * render_box_iou - fp_score / 30`)
+# and 10 mm adaptive 3D pose NMS are unchanged.
 
 dataset:
   name: tless
