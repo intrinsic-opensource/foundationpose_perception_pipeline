@@ -21,7 +21,7 @@ from foundationpose_perception_pipeline.config import (
     REPLACE_MID_NMS06_REFINEMENT_POLICY,
 )
 from foundationpose_perception_pipeline.dataset import Target
-from foundationpose_perception_pipeline.geometry import binary_mask_iou
+from foundationpose_perception_pipeline.geometry import bbox_from_mask_or_none, binary_mask_iou
 from foundationpose_perception_pipeline.inference.config import RefinementConfig
 from foundationpose_perception_pipeline.inference.detect import (
     base_text_state_from_prompt_state,  # noqa: F401
@@ -30,7 +30,9 @@ from foundationpose_perception_pipeline.pose import PoseFilterResult, PoseRender
 from foundationpose_perception_pipeline.visualize import xyxy_to_norm_cxcywh
 
 
-def _boxes_overlap(box_a: np.ndarray, box_b: np.ndarray) -> bool:
+def _boxes_overlap(box_a: np.ndarray | None, box_b: np.ndarray | None) -> bool:
+    if box_a is None or box_b is None:
+        return False
     return bool(box_a[2] > box_b[0] and box_b[2] > box_a[0] and box_a[3] > box_b[1] and box_b[3] > box_a[1])
 
 
@@ -41,14 +43,16 @@ def apply_mask_nms_with_indices(
     scores: np.ndarray,
     threshold: float,
 ) -> tuple[list[int], np.ndarray, np.ndarray, np.ndarray]:
-    """Apply score-ordered mask NMS (with bbox pre-rejection) and return kept indices with filtered arrays."""
+    """Apply score-ordered mask NMS (with tight-mask bbox pre-rejection) and return kept indices with filtered arrays."""
     if len(boxes) == 0:
         return [], boxes, masks, scores
+    tight_boxes = [bbox_from_mask_or_none(mask) for mask in masks]
+    use_bbox_prefilter = threshold >= 0.0
     order = np.argsort(-scores)
     keep: list[int] = []
     for index in order.tolist():
         if any(
-            _boxes_overlap(boxes[index], boxes[kept])
+            (not use_bbox_prefilter or _boxes_overlap(tight_boxes[index], tight_boxes[kept]))
             and binary_mask_iou(masks[index], masks[kept]) > threshold
             for kept in keep
         ):

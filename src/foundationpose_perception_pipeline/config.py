@@ -178,7 +178,7 @@ class DetectionSettings:
     """Detection preset, backend defaults, and preset table from ``defaults.yaml``."""
 
     sam3_confidence_threshold: float
-    preset: str = "cad_prompted"
+    preset: str = "text_prompted"
     presets: dict[str, dict[str, Any]] = field(default_factory=dict)
     sam3_confidence_overridden: bool = False
     preset_confidence_overridden: frozenset[str] = field(default_factory=frozenset)
@@ -562,7 +562,7 @@ def _algorithm_settings(
         det_raw = merged["detection"]
         det_overrides = overrides.get("detection") if isinstance(overrides.get("detection"), dict) else {}
         det_preset_overrides = det_overrides.get("presets") if isinstance(det_overrides.get("presets"), dict) else {}
-        preset_name = str(det_raw.get("preset", "cad_prompted"))
+        preset_name = str(det_raw.get("preset", "text_prompted"))
         presets_raw = {str(k): dict(v) for k, v in (det_raw.get("presets") or {}).items()}
         detection = DetectionSettings(
             sam3_confidence_threshold=float(det_raw["sam3_confidence_threshold"]),
@@ -594,12 +594,13 @@ def _algorithm_settings(
             overridden_keys=frozenset(rerank_overrides.keys()),
         )
         cp_raw = merged["cad_prompted"]
-        cad_prompted = CadPromptedSettings(
-            **{
-                f.name: (int if f.type in ("int", int) else float)(cp_raw[f.name])
-                for f in fields(CadPromptedSettings)
-            }
-        )
+        cp_kwargs: dict[str, Any] = {}
+        for f in fields(CadPromptedSettings):
+            raw_val = cp_raw[f.name]
+            if isinstance(raw_val, bool):
+                raise ValueError(f"{f.name} must not be a boolean, got {raw_val!r}")
+            cp_kwargs[f.name] = raw_val if f.type in ("int", int) else float(raw_val)
+        cad_prompted = CadPromptedSettings(**cp_kwargs)
         refinement = RefinementSettings(
             policy=str(merged["refinement"]["policy"]),
             low_miou=float(merged["refinement"]["low_miou"]),

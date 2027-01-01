@@ -12,6 +12,7 @@ their scores. That is what makes an offline cutoff sweep possible without re-run
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any
@@ -77,11 +78,15 @@ def apply_pose_nms(
     if radius_mm <= 0.0 or len(kept_indices) <= 1:
         return kept_indices, radius_mm
 
-    order = sorted(
-        kept_indices,
-        key=lambda idx: float(rows[idx]["rerank_score"]) if rows[idx]["rerank_score"] is not None else -1e9,
-        reverse=True,
-    )
+    def _sort_key(idx: int) -> tuple[int, float]:
+        raw = rows[idx]["rerank_score"]
+        if raw is not None:
+            val = float(raw)
+            if math.isfinite(val):
+                return (1, val)
+        return (0, 0.0)
+
+    order = sorted(kept_indices, key=_sort_key, reverse=True)
     surviving: list[int] = []
     centers_mm: list[np.ndarray] = []
     radius_sq = radius_mm * radius_mm

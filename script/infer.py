@@ -89,6 +89,7 @@ inject_external_paths(REPO_ROOT, FOUNDATIONPOSE_ROOT_DEFAULT)
 
 from foundationpose_perception_pipeline.inference.config import InferenceConfig  # noqa: E402
 from foundationpose_perception_pipeline.inference.detect import (  # noqa: E402
+    AUTO_DETECTION_BACKEND,
     add_detection_arguments,
     add_rerank_arguments,
     base_text_state_from_prompt_state,
@@ -117,7 +118,11 @@ def parse_args() -> argparse.Namespace:
     """Parse CLI arguments for inference-only execution."""
     settings = settings_from_argv()
     preset_name, preset_defaults = effective_preset_defaults(settings)
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
     add_config_argument(parser)
     parser.add_argument("--dataset", required=True)
     parser.add_argument("--dataset-root", type=Path, default=settings.dataset.root)
@@ -245,11 +250,13 @@ def run_inference(args: argparse.Namespace) -> Path:
     inference_config = InferenceConfig.from_args(args, presets=settings.detection.presets)
     det_cfg = inference_config.detection
     require_box_decoder = inference_config.refinement.policy != NO_REFINEMENT_POLICY
+    cli_options = detection_options_from_args(args)
     resolved_backend, seg_models_dir = resolve_detection_backend(
         det_cfg.backend,
         default_models_dir=settings.models_dir,
         models_dir_overrides=detection_models_dirs_from_args(args),
-        options=det_cfg.options,
+        options=cli_options if det_cfg.backend == AUTO_DETECTION_BACKEND else det_cfg.options,
+        presets=settings.detection.presets,
         require_box_decoder=require_box_decoder,
     )
 
@@ -258,7 +265,7 @@ def run_inference(args: argparse.Namespace) -> Path:
         settings,
         resolved_backend=resolved_backend,
         explicit_args=explicit_args_from_namespace(args),
-        cli_options=detection_options_from_args(args),
+        cli_options=cli_options,
         backend_overridden=getattr(args, "segmentation_backend", None) is not None,
     )
     resolved_det_cfg = inference_config.detection
@@ -326,23 +333,23 @@ def run_inference(args: argparse.Namespace) -> Path:
             )
             depth_sec = time.perf_counter() - depth_started
             camera_matrix = scene_camera_matrix(dataset_dir, scene_id, split=args.split)
-            depth_result = {"depth_m": depth_m.astype(np.float32), "camera_matrix": camera_matrix}
-
             image = Image.open(image_path(dataset_dir, scene_id, 0, args.split)).convert("RGB")
             rgb_w, rgb_h = image.size
             depth_h, depth_w = depth_m.shape
             depth_image_size = (depth_w, depth_h)
-            pose_image_np = np.asarray(image.resize(depth_image_size, Image.Resampling.BILINEAR), dtype=np.uint8)
-            camera_matrix_depth = camera_matrix.copy()
+            depth_m_f32 = depth_m.astype(np.float32)
+            camera_matrix_depth = camera_matrix.astype(np.float64, copy=True)
             if (depth_w, depth_h) != (rgb_w, rgb_h):
                 camera_matrix_depth[0, :] *= depth_w / float(rgb_w)
                 camera_matrix_depth[1, :] *= depth_h / float(rgb_h)
+            depth_result = {"depth_m": depth_m_f32, "camera_matrix": camera_matrix_depth}
+            pose_image_np = np.asarray(image.resize(depth_image_size, Image.Resampling.BILINEAR), dtype=np.uint8)
 
             scene_loop_started = time.perf_counter()
             image_state = pose_estimator.begin_scene(
                 image,
                 depth_image_size,
-                depth_m=depth_m.astype(np.float32),
+                depth_m=depth_m_f32,
                 camera_matrix=camera_matrix_depth,
             )
 

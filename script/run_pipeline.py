@@ -101,7 +101,7 @@ def parse_args() -> argparse.Namespace:
     """
     settings = settings_from_argv()
     preset_name, preset_defaults = effective_preset_defaults(settings)
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     add_config_argument(parser)
     parser.add_argument("--dataset-root", type=Path, default=settings.dataset.root)
     parser.add_argument("--split", default=settings.dataset.split)

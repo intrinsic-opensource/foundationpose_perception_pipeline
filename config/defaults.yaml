@@ -25,8 +25,8 @@ detection:
   # Active detector preset: "cad_prompted", "text_prompted", or "auto".
   # Switching this single key selects the segmentation backend and its tuned defaults (including
   # rerank formula/cutoff and 3D pose NMS unless overridden explicitly under `rerank:`).
-  # Defaults to `cad_prompted` (Apache-2.0 Grounding-DINO Swin-B + SAM 2.1 Hiera-Large +
-  # DINOv2 ViT-L/14, FP16 TRT, box_thresh=0.15, confidence_threshold=0.35).
+  # Defaults to `text_prompted` (SAM3); select `cad_prompted` (Apache-2.0 Grounding-DINO Swin-B +
+  # SAM 2.1 Hiera-Large + DINOv2 ViT-L/14, FP16 TRT, box_thresh=0.15, confidence_threshold=0.35) to opt in.
   preset: text_prompted
   # Default proposal confidence threshold applied before matching.
   # CONVENTIONAL, not measured: a deliberately permissive floor, because the rerank stage below is
@@ -105,8 +105,8 @@ rerank:
   # `--detection-preset` (or `--segmentation-backend`) on the CLI switches to that backend's matched
   # rerank defaults unless you also pass `--rerank-*` / `--pose-nms-mm`.
   policy: soft_global_v1
-  # Threshold on the default `cad_prompted` formula below (changing weights or cutoff without the
-  # other is meaningless); see `detection.presets.text_prompted.rerank_cutoff` for SAM3's cutoff.
+  # Threshold on the default `text_prompted` formula below (changing weights or cutoff without the
+  # other is meaningless); see `detection.presets.cad_prompted.rerank_cutoff` for CAD-prompted detection.
   cutoff: 4.19446449798917
   # The weights ARE parsed from this string -- it is configuration, not a label. `--rerank-weight-*`
   # overrides them per run, and the report records the weights actually applied.
@@ -270,9 +270,9 @@ validation:
   # `--find-shift` output instead, which reports the best-fit pixel offset and names the cause.
   tolerance_mm: 2.0
   min_within_5mm: 0.95
-  # Offline rerank-cutoff sweep grid used by tools/sweep_rerank_cutoff.py. Both shipped preset
-  # cutoffs (4.35 for `cad_prompted` and 4.19446449798917 for `text_prompted`) sit inside the grid
-  # so the sweep reports the tuned operating point alongside its neighbours.
+  # Offline rerank-cutoff sweep grid used by tools/sweep_rerank_cutoff.py. The entry
+  # 4.19446449798917 is intentionally identical to rerank.cutoff above: the tuned operating
+  # point sits inside its own sweep grid so the sweep reports it alongside its neighbours.
   cutoffs:
     - -1.0e9
     - 0.0

@@ -70,6 +70,7 @@ from foundationpose_perception_pipeline.evaluation.report import (  # noqa: E402
     PipelineReportConfig,
     write_pipeline_outputs,
 )
+from foundationpose_perception_pipeline.inference.detect import resolve_preset_defaults  # noqa: E402
 from foundationpose_perception_pipeline.inference.select import apply_pose_nms  # noqa: E402
 from foundationpose_perception_pipeline.pose import PoseRenderer  # noqa: E402
 
@@ -483,11 +484,13 @@ def run_evaluation(args: argparse.Namespace) -> dict[str, Any]:
             "used at inference time."
         )
 
+    saved_conf = inference_config.get("confidence_threshold")
+    confidence_threshold = float(
+        resolve_preset_defaults(settings)["confidence_threshold"] if saved_conf is None else saved_conf
+    )
     config = PipelineReportConfig(
         dataset=args.dataset,
-        confidence_threshold=float(
-            inference_config.get("confidence_threshold", settings.detection.sam3_confidence_threshold)
-        ),
+        confidence_threshold=confidence_threshold,
         depth_source="foundationstereo",
         min_visible_fraction=args.min_visible_fraction,
         pose_match_threshold=args.pose_match_threshold,

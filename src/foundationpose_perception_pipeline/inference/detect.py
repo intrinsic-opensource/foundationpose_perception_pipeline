@@ -30,6 +30,7 @@ from foundationpose_perception_pipeline.inference.config import (
     DetectionConfig,
     InferenceConfig,
     preset_for_backend,
+    preset_options_for_backend,
 )
 from foundationpose_perception_pipeline.inference.models import (
     DetectionPreset,
@@ -212,8 +213,9 @@ def register_detection_backend(backend: DetectionBackend) -> None:
 def _ensure_builtin_backends() -> None:
     if _BUILTINS_LOADED[0]:
         return
-    _BUILTINS_LOADED[0] = True
     from foundationpose_perception_pipeline.inference.sam3 import backend as _sam3_backend  # noqa: F401
+
+    _BUILTINS_LOADED[0] = True
 
 
 def registered_detection_backends() -> dict[str, DetectionBackend]:
@@ -264,6 +266,7 @@ def resolve_detection_backend(
     default_models_dir: Path | str | None = None,
     models_dir_overrides: Mapping[str, Path | str | None] | None = None,
     options: Mapping[str, Any] | None = None,
+    presets: Mapping[str, Mapping[str, Any]] | None = None,
     require_box_decoder: bool = False,
 ) -> tuple[str, Path]:
     """Resolve ``requested`` (or ``auto``) and return ``(backend_name, resolved_models_dir)``."""
@@ -276,6 +279,9 @@ def resolve_detection_backend(
         raw = overrides.get(name)
         return Path(raw).expanduser().resolve() if raw is not None else default_root
 
+    def _opts_for(name: str) -> dict[str, Any]:
+        return preset_options_for_backend(presets, name, opts) if presets is not None else opts
+
     req = str(requested)
     if req != AUTO_DETECTION_BACKEND:
         if req not in backends:
@@ -283,7 +289,7 @@ def resolve_detection_backend(
                 f"Unknown detection backend {requested!r}; choices: {', '.join(detection_backend_choices())}"
             )
         root = _dir_for(req)
-        missing = backends[req].missing_files(root, opts, require_box_decoder=require_box_decoder)
+        missing = backends[req].missing_files(root, _opts_for(req), require_box_decoder=require_box_decoder)
         if missing:
             raise FileNotFoundError(
                 f"Missing required files for {req} backend in {root}: {', '.join(missing)}"
@@ -293,7 +299,7 @@ def resolve_detection_backend(
     missing_summary: list[str] = []
     for entry in _ordered_backends(backends):
         root = _dir_for(entry.name)
-        missing = entry.missing_files(root, opts, require_box_decoder=require_box_decoder)
+        missing = entry.missing_files(root, _opts_for(entry.name), require_box_decoder=require_box_decoder)
         if not missing:
             return entry.name, root
         missing_summary.append(f"{entry.name} ({root}) missing: {', '.join(missing)}")

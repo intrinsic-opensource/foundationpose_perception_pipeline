@@ -36,8 +36,6 @@ from typing import Any
 from foundationpose_perception_pipeline.config import (
     DEFAULT_DETECTION_PRESET,
     DEFAULT_DETECTION_PRESETS,
-    DEFAULT_POSE_NMS_MM,
-    DEFAULT_RERANK_WEIGHTS,
     DEFAULT_SAM3_RESOLUTION,
 )
 from foundationpose_perception_pipeline.inference.models import (
@@ -76,6 +74,23 @@ def preset_for_backend(
     return None, None
 
 
+def preset_options_for_backend(
+    presets: Mapping[str, Mapping[str, Any]],
+    backend: str,
+    overrides: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return non-meta options for ``backend``'s matching preset overlaid with non-None ``overrides``."""
+    _, matched = preset_for_backend(presets, backend)
+    merged: dict[str, Any] = (
+        {k: v for k, v in matched.items() if k not in _PRESET_META_KEYS} if matched is not None else {}
+    )
+    if overrides:
+        for key, value in overrides.items():
+            if value is not None:
+                merged[key] = value
+    return merged
+
+
 @dataclass(frozen=True)
 class DetectionConfig:
     """Backend-agnostic proposal generation configuration.
@@ -92,7 +107,7 @@ class DetectionConfig:
         if DEFAULT_DETECTION_PRESET == DetectionPreset.AUTO
         else str(
             DEFAULT_DETECTION_PRESETS.get(DEFAULT_DETECTION_PRESET, {}).get(
-                "backend", SegmentationBackend.CAD_PROMPTED.value
+                "backend", SegmentationBackend.SAM3.value
             )
         )
     )
@@ -231,8 +246,8 @@ class SelectionConfig:
     weight_sam_score: float = 2.0
     weight_render_mask_iou: float = 4.0
     weight_render_box_iou: float = 1.0
-    fp_score_divisor: float = float(DEFAULT_RERANK_WEIGHTS["fp_score_divisor"])
-    pose_nms_mm: float = DEFAULT_POSE_NMS_MM
+    fp_score_divisor: float = 100.0
+    pose_nms_mm: float = 0.0
 
     def __post_init__(self) -> None:
         """Reject a zero divisor or negative pose-NMS radius at construction rather than at the first proposal."""
@@ -269,7 +284,7 @@ class SelectionConfig:
             weight_render_mask_iou=float(args.rerank_weight_render_mask_iou),
             weight_render_box_iou=float(args.rerank_weight_render_box_iou),
             fp_score_divisor=float(args.rerank_fp_score_divisor),
-            pose_nms_mm=float(getattr(args, "pose_nms_mm", DEFAULT_POSE_NMS_MM)),
+            pose_nms_mm=float(getattr(args, "pose_nms_mm", 0.0)),
         )
 
 
