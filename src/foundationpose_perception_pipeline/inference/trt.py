@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import logging
 import math
+import os
+import stat
 from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -25,7 +27,6 @@ from foundationpose_perception_pipeline.inference.trt_build import (
     build_cached_engine,
     read_sidecar,
 )
-from foundationpose_perception_pipeline.io.files import non_empty_file
 
 logger = logging.getLogger(__name__)
 
@@ -180,10 +181,11 @@ class DeviceBuffer:
             _cuda_check(cudart.cudaFree(old_ptr))
 
     def release(self) -> None:
+        if self.ptr:
+            _cuda_check(cudart.cudaSetDevice(self.device_id))
         self._released = True
         ptr, self.ptr, self.capacity_bytes = self.ptr, 0, 0
         if ptr:
-            _cuda_check(cudart.cudaSetDevice(self.device_id))
             _cuda_check(cudart.cudaFree(ptr))
 
     def __del__(self) -> None:
@@ -217,6 +219,7 @@ class TRTEngine:
         self.engine: trt.ICudaEngine | None = None
         self.context: trt.IExecutionContext | None = None
         self._runtime: trt.Runtime | None = None
+        self.source_digest: str | None = None
 
         if input_shapes is not None and profiles is not None:
             raise ValueError("Pass either `input_shapes` or `profiles`, not both.")
@@ -243,47 +246,70 @@ class TRTEngine:
         trt.init_libnvinfer_plugins(self._logger, "")
         self._runtime = trt.Runtime(self._logger)
 
-        if is_onnx:
-            assert self.engine_path is not None
-            self.engine_path = build_cached_engine(
-                self.engine_path,
-                input_shapes=input_shapes,
-                profiles=profiles,
-                precision=precision,
-                device_id=device_id,
-                models_dir=models_dir,
-            )
-            self._label = str(self.engine_path)
-        elif self.engine_path is not None:
-            sidecar = read_sidecar(self.engine_path)
-            if sidecar is not None and "precision" in sidecar and str(sidecar["precision"]) != precision:
-                logger.warning(
-                    "Precompiled TensorRT plan %s was built with precision=%r; ignoring requested precision=%r",
-                    self.engine_path,
-                    sidecar["precision"],
-                    precision,
-                )
-            elif sidecar is None and precision != DEFAULT_PRECISION:
-                logger.debug(
-                    "Using precompiled TensorRT plan %s; requested precision=%r only applies when building from ONNX",
-                    self.engine_path,
-                    precision,
-                )
-
-        if raw_plan is not None:
-            if raw_plan:
-                self.engine = self._runtime.deserialize_cuda_engine(raw_plan)
-        elif self.engine_path is not None and non_empty_file(self.engine_path):
-            self.engine = self._runtime.deserialize_cuda_engine(self.engine_path.read_bytes())
-
-        if self.engine is None:
-            self.release()
-            raise PlanLoadError(
-                f"Failed to load TensorRT plan: {self._label}. "
-                "Supply a compatible plan or an ONNX source for automatic compilation."
-            )
-
         try:
+            if is_onnx:
+                assert self.engine_path is not None
+                self.engine_path = build_cached_engine(
+                    self.engine_path,
+                    input_shapes=input_shapes,
+                    profiles=profiles,
+                    precision=precision,
+                    device_id=device_id,
+                    models_dir=models_dir,
+                )
+                self._label = str(self.engine_path)
+            elif self.engine_path is not None:
+                sidecar = read_sidecar(self.engine_path)
+                if sidecar is not None and "precision" in sidecar and str(sidecar["precision"]) != precision:
+                    logger.warning(
+                        "Precompiled TensorRT plan %s was built with precision=%r; ignoring requested precision=%r",
+                        self.engine_path,
+                        sidecar["precision"],
+                        precision,
+                    )
+                elif sidecar is None and precision != DEFAULT_PRECISION:
+                    logger.debug(
+                        "Using precompiled TensorRT plan %s; requested precision=%r only applies when building from ONNX",
+                        self.engine_path,
+                        precision,
+                    )
+
+            if raw_plan is not None:
+                if raw_plan:
+                    self.engine = self._runtime.deserialize_cuda_engine(raw_plan)
+            elif self.engine_path is not None:
+                plan_bytes: bytes | None = None
+                plan_stat: os.stat_result | None = None
+                with suppress(OSError), self.engine_path.open("rb") as fh:
+                    st = os.fstat(fh.fileno())
+                    if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                        plan_bytes = fh.read()
+                        plan_stat = st
+                if plan_bytes:
+                    assert plan_stat is not None
+                    self.engine = self._runtime.deserialize_cuda_engine(plan_bytes)
+                    if self.engine is not None:
+                        plan_sidecar = read_sidecar(self.engine_path)
+                        digest = plan_sidecar.get("model_sha256") if plan_sidecar is not None else None
+                        if (
+                            plan_sidecar is not None
+                            and isinstance(digest, str)
+                            and digest
+                            and plan_sidecar.get("plan_size") == plan_stat.st_size
+                            and plan_sidecar.get("plan_mtime_ns") == plan_stat.st_mtime_ns
+                        ):
+                            self.source_digest = digest
+                        elif not is_onnx:
+                            self.source_digest = (
+                                f"stat:{self.engine_path.name}:{plan_stat.st_size}:{plan_stat.st_mtime_ns}"
+                            )
+
+            if self.engine is None:
+                raise PlanLoadError(
+                    f"Failed to load TensorRT plan: {self._label}. "
+                    "Supply a compatible plan or an ONNX source for automatic compilation."
+                )
+
             self.context = self.engine.create_execution_context()
             if self.context is None:
                 raise RuntimeError(f"Failed to create execution context: {self._label}")

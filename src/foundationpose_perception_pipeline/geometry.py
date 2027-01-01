@@ -180,7 +180,7 @@ def ensure_rgb_uint8(image: Any) -> np.ndarray:
 
         if arr.dtype == np.uint8:
             rgb = arr
-        else:
+        elif np.issubdtype(arr.dtype, np.floating):
             rgb_f = arr.astype(np.float32, copy=False)
             finite_mask = np.isfinite(rgb_f)
             scale = (255.0 if float(rgb_f[finite_mask].max()) <= 1.0 else 1.0) if np.any(finite_mask) else 1.0
@@ -188,6 +188,8 @@ def ensure_rgb_uint8(image: Any) -> np.ndarray:
                 pos_fill = 1.0 if scale == 255.0 else 255.0
                 rgb_f = np.nan_to_num(rgb_f, nan=0.0, posinf=pos_fill, neginf=0.0)
             rgb = np.clip(np.rint(rgb_f * scale), 0.0, 255.0).astype(np.uint8)
+        else:
+            raise ValueError(f"Expected uint8 or floating-point RGB image, got dtype {arr.dtype}")
 
     if rgb.ndim != 3 or rgb.shape[2] != 3 or rgb.shape[0] <= 0 or rgb.shape[1] <= 0:
         raise ValueError(f"Expected non-empty (H, W, 3) RGB image, got shape {rgb.shape}")

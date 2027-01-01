@@ -50,7 +50,11 @@ class PoseRenderer:
         self.mesh_cache: dict[tuple[str, int], tuple[np.ndarray, np.ndarray]] = {}
 
     def mesh_path(self, dataset: str, obj_id: int) -> Path:
-        """Return the CAD mesh path for one dataset/object pair (subclass hook for non-PLY formats)."""
+        """Return the CAD mesh path for one dataset/object pair.
+
+        Subclass hook; ``mesh()`` reads binary little-endian PLY, so subclasses
+        returning another format must override ``mesh()`` as well.
+        """
         return self.dataset_root / dataset / self.models_subdir / f"obj_{obj_id:06d}.ply"
 
     def mesh(self, dataset: str, obj_id: int) -> tuple[np.ndarray, np.ndarray]:
@@ -59,8 +63,7 @@ class PoseRenderer:
 
         key = (dataset, obj_id)
         if key not in self.mesh_cache:
-            path = self.dataset_root / dataset / self.models_subdir / f"obj_{obj_id:06d}.ply"
-            self.mesh_cache[key] = read_binary_little_endian_ply(path)
+            self.mesh_cache[key] = read_binary_little_endian_ply(self.mesh_path(dataset, obj_id))
         return self.mesh_cache[key]
 
     def mesh_extents_mm(self, dataset: str, obj_id: int) -> tuple[float, float, float]:

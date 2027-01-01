@@ -638,13 +638,17 @@ def _publish_plan(destination: Path, serialized: Any, metadata: dict[str, Any]) 
     plan in atomically, then publish the new sidecar atomically.
     """
     sidecar = destination.with_suffix(".plan.json")
-    payload = json.dumps(metadata, indent=2)
     with (
         atomic_write_path(destination, suffix=".plan.tmp", replace=False) as tmp_plan,
         atomic_write_path(sidecar, suffix=".plan.json.tmp", replace=False) as tmp_sidecar,
     ):
         with tmp_plan.open("wb") as handle:
             handle.write(serialized)
+        plan_stat = tmp_plan.stat()
+        payload = json.dumps(
+            dict(metadata, plan_size=plan_stat.st_size, plan_mtime_ns=plan_stat.st_mtime_ns),
+            indent=2,
+        )
         tmp_sidecar.write_text(payload, encoding="utf-8")
         sidecar.unlink(missing_ok=True)
         os.replace(tmp_plan, destination)
