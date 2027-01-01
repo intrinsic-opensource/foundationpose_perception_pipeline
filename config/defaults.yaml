@@ -22,23 +22,91 @@
 models_dir: ../../models
 
 detection:
-  # SAM3 confidence threshold applied to proposals before matching.
+  # Active detector preset: "cad_prompted", "text_prompted", or "auto".
+  # Switching this single key selects the segmentation backend and its tuned defaults (including
+  # rerank formula/cutoff and 3D pose NMS unless overridden explicitly under `rerank:`).
+  # Defaults to `cad_prompted` (Apache-2.0 Grounding-DINO Swin-B + SAM 2.1 Hiera-Large +
+  # DINOv2 ViT-L/14, FP16 TRT, box_thresh=0.15, confidence_threshold=0.35).
+  preset: text_prompted
+  # Default proposal confidence threshold applied before matching.
   # CONVENTIONAL, not measured: a deliberately permissive floor, because the rerank stage below is
-  # what is meant to remove weak proposals -- it can see render agreement, which a raw SAM3 score
-  # cannot. Raising it here would discard proposals before anything geometric has looked at them.
-  # Every SAM3 entry point reads this value; do not hardcode it in a script.
+  # what is meant to remove weak proposals -- it can see render agreement, which a raw detector
+  # score cannot. Raising it here would discard proposals before anything geometric has looked at
+  # them. Kept at top level for backward compatibility with existing profiles and SAM3 callers.
   sam3_confidence_threshold: 0.2
+  presets:
+    cad_prompted:
+      backend: cad_prompted
+      gdino_variant: base
+      gdino_box_thresh: 0.15
+      sam2_variant: large
+      dinov2_variant: large
+      confidence_threshold: 0.35
+      trt_precision: fp16
+      top_k: 32
+      pred_iou_thresh: 0.5
+      nms_iou_thresh: 0.7
+      min_mask_pixels: 64
+      batch_size: 64
+      num_views: 42
+      num_inplane_rotations: 4
+      template_image_size: 224
+      max_render_faces: 15000
+      decimation_target_faces: 5000
+      rerank_formula: "2 * sam_score + 4 * render_mask_iou + 1 * render_box_iou - fp_score / 30"
+      rerank_cutoff: 4.35
+      pose_nms_mm: 10.0
+    text_prompted:
+      backend: sam3
+      confidence_threshold: 0.2
+      trt_precision: fp32
+      rerank_formula: "2 * sam_score + 4 * render_mask_iou + 1 * render_box_iou - fp_score / 100"
+      # MEASURED AND FITTED -- the 17 significant digits are not decoration, they are the raw output
+      # of a sweep over one dataset's result set (tools/sweep_rerank_cutoff.py). Two consequences
+      # worth knowing before editing it: it was tuned on a SINGLE dataset, so it is the least
+      # portable value in this file; and it is a threshold on the formula above, so changing either
+      # weights or cutoff without the other is meaningless.
+      rerank_cutoff: 4.19446449798917
+      pose_nms_mm: 0.0
+
+cad_prompted:
+  # Template cropping, 2D/3D geometric matching, and appearance-scoring constants for the
+  # Grounding-DINO + SAM 2.1 + DINOv2 CAD-prompted backend. Centralized here so the primary scoring
+  # weights and thresholds live in config rather than as Python literals.
+  crop_padding: 1.1
+  patch_fg_threshold: 0.25
+  weight_cls: 0.45
+  weight_patch: 0.35
+  weight_geo: 0.12
+  weight_shape_2d: 0.08
+  geo_log_sigma: 0.45
+  min_scale: 0.55
+  max_scale: 1.65
+  top_m_views: 5
+  trim_fraction: 0.7
+  vis_area_floor: 0.25
+  vis_area_exponent: 0.20
+  shape_ar_sigma: 0.45
+  shape_fill_sigma: 0.45
+  shape_border_relax: 1.6
+  depth_mad_sigmas: 4.5
+  depth_mad_floor_m: 0.04
+  max_texture_side: 512
+  dark_albedo_floor: 48.0
+  max_cached_banks: 64
 
 rerank:
   # Proposal reranking after FoundationPose. "all" keeps every proposal (off); "soft_global_v1"
   # applies the object-agnostic rule below. Defaults to soft_global_v1 so a bare run matches the
-  # configuration this pipeline was tuned and measured against.
+  # configuration this pipeline was tuned and measured against. Each named preset under
+  # `detection.presets` carries its own matched formula/cutoff/pose_nms_mm (the top-level values
+  # below act as the fallback when `preset: auto` or a preset omits a key). Explicit profile
+  # `overrides.rerank` win over a profile-level `detection.preset`; passing a *different*
+  # `--detection-preset` (or `--segmentation-backend`) on the CLI switches to that backend's matched
+  # rerank defaults unless you also pass `--rerank-*` / `--pose-nms-mm`.
   policy: soft_global_v1
-  # MEASURED AND FITTED -- the 17 significant digits are not decoration, they are the raw output of
-  # a sweep over one dataset's result set (tools/sweep_rerank_cutoff.py). Two consequences worth
-  # knowing before editing it: it was tuned on a SINGLE dataset, so it is the least portable value
-  # in this file; and it is a threshold on the formula below, so changing either weights or cutoff
-  # without the other is meaningless.
+  # Threshold on the default `cad_prompted` formula below (changing weights or cutoff without the
+  # other is meaningless); see `detection.presets.text_prompted.rerank_cutoff` for SAM3's cutoff.
   cutoff: 4.19446449798917
   # The weights ARE parsed from this string -- it is configuration, not a label. `--rerank-weight-*`
   # overrides them per run, and the report records the weights actually applied.
@@ -47,9 +115,13 @@ rerank:
   # whether the POSE is right; sam_score is a detection confidence and says nothing about pose;
   # fp_score is FoundationPose's own score, divided down because its scale is unbounded.
   formula: "2 * sam_score + 4 * render_mask_iou + 1 * render_box_iou - fp_score / 100"
+  # Adaptive 3D pose NMS radius in mm (0 disables). Two kept poses of the same object whose 3D
+  # translations fall within min(pose_nms_mm, 0.5 * min_extent_mm) are deduplicated, keeping the
+  # higher rerank score.
+  pose_nms_mm: 0.0
 
 refinement:
-  # CAD box-prompt SAM3 refinement pass. "none" disables it; "replace_mid_nms06" replaces
+  # CAD box-prompt refinement pass using the active segmentation backend. "none" disables it; "replace_mid_nms06" replaces
   # mid-overlap proposals and re-runs NMS at the threshold below. Defaults to replace_mid_nms06
   # to match the configuration the other defaults here were measured against.
   policy: replace_mid_nms06
@@ -198,9 +270,9 @@ validation:
   # `--find-shift` output instead, which reports the best-fit pixel offset and names the cause.
   tolerance_mm: 2.0
   min_within_5mm: 0.95
-  # Offline rerank-cutoff sweep grid used by tools/sweep_rerank_cutoff.py. The entry
-  # 4.19446449798917 is intentionally identical to rerank.cutoff above: the tuned operating
-  # point sits inside its own sweep grid so the sweep reports it alongside its neighbours.
+  # Offline rerank-cutoff sweep grid used by tools/sweep_rerank_cutoff.py. Both shipped preset
+  # cutoffs (4.35 for `cad_prompted` and 4.19446449798917 for `text_prompted`) sit inside the grid
+  # so the sweep reports the tuned operating point alongside its neighbours.
   cutoffs:
     - -1.0e9
     - 0.0

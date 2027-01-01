@@ -57,19 +57,22 @@ from pathlib import Path
 from foundationpose_perception_pipeline.config import (
     DEFAULT_RERANK_POLICY,
     DEFAULT_SAM3_REFINEMENT_POLICY,
-    DEFAULT_SAM3_RESOLUTION,
     FOUNDATIONPOSE_ROOT_DEFAULT,
     KEEP_ALL_RERANK_POLICY,
     NO_REFINEMENT_POLICY,
     REPLACE_MID_NMS06_REFINEMENT_POLICY,
     SOFT_GLOBAL_RERANK_POLICY,
     add_config_argument,
-    rerank_weights_from_formula,
     settings_from_argv,
 )
 from foundationpose_perception_pipeline.inference.depth import (
     add_backend_arguments,
     depth_backend_choices,
+)
+from foundationpose_perception_pipeline.inference.detect import (
+    add_detection_arguments,
+    add_rerank_arguments,
+    effective_preset_defaults,
 )
 from foundationpose_perception_pipeline.inference.source import (
     add_source_arguments,
@@ -97,6 +100,7 @@ def parse_args() -> argparse.Namespace:
     and a profile's `overrides:` block reaches the CLI.
     """
     settings = settings_from_argv()
+    preset_name, preset_defaults = effective_preset_defaults(settings)
     parser = argparse.ArgumentParser(description=__doc__)
     add_config_argument(parser)
     parser.add_argument("--dataset-root", type=Path, default=settings.dataset.root)
@@ -130,20 +134,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--device",
         default="cuda",
-        help="CUDA device for SAM3 and FoundationStereo ('cuda' or 'cuda:<id>').",
+        help="CUDA device for detector and FoundationStereo ('cuda' or 'cuda:<id>').",
     )
-    parser.add_argument(
-        "--resolution",
-        type=int,
-        choices=[DEFAULT_SAM3_RESOLUTION],
-        default=DEFAULT_SAM3_RESOLUTION,
-        help=f"Fixed SAM3 ONNX input size ({DEFAULT_SAM3_RESOLUTION}x{DEFAULT_SAM3_RESOLUTION}); retained for CLI compatibility.",
-    )
-    parser.add_argument(
-        "--confidence-threshold",
-        type=float,
-        default=settings.detection.sam3_confidence_threshold,
-    )
+    add_detection_arguments(parser, preset_name=preset_name, preset_defaults=preset_defaults)
     parser.add_argument(
         "--depth-source",
         choices=depth_source_choices(),
@@ -316,34 +309,7 @@ def parse_args() -> argparse.Namespace:
         default=settings.refinement.nms_threshold,
         help="Mask-NMS IoU threshold applied after refinement replacement.",
     )
-    parser.add_argument(
-        "--rerank-cutoff",
-        type=float,
-        default=settings.rerank.cutoff,
-        help="Keep proposals whose soft-global rerank score is at least this cutoff.",
-    )
-    # Parsed from the profile's `rerank.formula` rather than hardcoded here, so the string in the
-    # config and the arithmetic that runs cannot drift apart. Override a single weight on the CLI
-    # if you need to; the report records the weights actually applied, not the string.
-    rerank_weights = rerank_weights_from_formula(settings.rerank.formula)
-    parser.add_argument(
-        "--rerank-weight-sam-score", type=float, default=rerank_weights["weight_sam_score"]
-    )
-    parser.add_argument(
-        "--rerank-weight-render-mask-iou", type=float, default=rerank_weights["weight_render_mask_iou"]
-    )
-    parser.add_argument(
-        "--rerank-weight-render-box-iou", type=float, default=rerank_weights["weight_render_box_iou"]
-    )
-    parser.add_argument(
-        "--rerank-fp-score-divisor",
-        type=float,
-        default=rerank_weights["fp_score_divisor"],
-        help=(
-            "FoundationPose score term divisor for soft-global reranking. "
-            "The score contribution is `-fp_score / rerank_fp_score_divisor`."
-        ),
-    )
+    add_rerank_arguments(parser, preset_defaults)
     parser.add_argument("--foundationpose-root", type=Path, default=FOUNDATIONPOSE_ROOT_DEFAULT)
     parser.add_argument("--fp-library", type=Path, default=None)
     parser.add_argument("--fp-refine-model-path", type=Path, default=None)
@@ -353,7 +319,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--fp-prepare-batch", type=int, default=64)
     parser.add_argument("--fp-n-hypotheses", type=int, default=64)
     parser.add_argument("--fp-n-refine", type=int, default=3)
-    parser.add_argument("--sam3-models-dir", type=Path, default=None, help="Directory containing exported SAM3 engines and vocabulary.")
     parser.add_argument("--overwrite-depth", action="store_true")
     parser.add_argument("--overwrite-results", action="store_true")
     parser.add_argument("--max-scenes", type=int, default=None)
@@ -471,6 +436,7 @@ def main() -> None:
     # cutoff. Passing args.rerank_cutoff here would be a no-op in the normal case but would
     # silently re-select if the two ever diverged.
     evaluation_args.rerank_cutoff = None
+    evaluation_args.pose_nms_mm = None
     evaluation_args.no_depth_metrics = args.no_depth_metrics or not depth_source.depth_metrics_meaningful
     # Settings `evaluate.py` exposes as flags on its own parser and this one does not. They are
     # supplied from the resolved profile rather than left absent: this namespace is built from

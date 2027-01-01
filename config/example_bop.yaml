@@ -22,7 +22,8 @@ dataset:
   #   <root>/<dataset>/dataset_map.json             ({object name: object id})
   #
   # NOTE dataset_map.json is NOT part of the BOP spec -- BOP identifies objects by integer id
-  # only, and this pipeline prompts SAM3 with text, so it needs a name for each id. You write it.
+  # only, and the pipeline uses a name per id in reports/CLI flags (and as the fallback text
+  # prompt when running the optional `text_prompted` preset). You write it.
   root: ../../my_bop_datasets
 
   # Which subfolders of `root` count as datasets when none is named explicitly.
@@ -79,11 +80,11 @@ output:
   # Subfolder of `root` used by the batch runner for its aggregate report.
   batch_subdir: batch_run
 
-# Text prompt per object name from dataset_map.json. Any object not listed falls back to its
-# object name with underscores replaced by spaces, which is often good enough.
+# Text prompt per object name from dataset_map.json (used only by the optional `text_prompted` preset;
+# ignored by the default CAD-prompted `cad_prompted` preset). Any object not listed falls back
+# to its object name with underscores replaced by spaces, which is often good enough.
 #
-# These are the text prompts SAM3 is given, so they should describe the object as it appears in
-# the image, not name its part number.
+# When using SAM3, describe the object as it appears in the image rather than its part number.
 prompts:
   # my_object_name: a short natural-language description
   {}
@@ -146,6 +147,8 @@ regression:
 #     # width rescales silently, so change this and rebuild together, never one alone.
 #     foundation_stereo_max_width: 800
 #   detection:
+#     # Switch between "cad_prompted" (default, Grounding-DINO + SAM 2.1 + DINOv2), "text_prompted" (SAM3), or "auto".
+#     preset: cad_prompted
 #     sam3_confidence_threshold: 0.3
 #   ground_truth:
 #     min_visible_fraction: 0.2

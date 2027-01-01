@@ -25,10 +25,13 @@ Two ways in:
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import sys
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass, field, fields
 from datetime import date
 from functools import cache
 from pathlib import Path
@@ -172,9 +175,80 @@ class DatasetProfile:
 
 @dataclass(frozen=True)
 class DetectionSettings:
-    """SAM3 detection thresholds."""
+    """Detection preset, backend defaults, and preset table from ``defaults.yaml``."""
 
     sam3_confidence_threshold: float
+    preset: str = "cad_prompted"
+    presets: dict[str, dict[str, Any]] = field(default_factory=dict)
+    sam3_confidence_overridden: bool = False
+    preset_confidence_overridden: frozenset[str] = field(default_factory=frozenset)
+
+    def active_preset(self, preset_name: str | None = None) -> dict[str, Any]:
+        """Return the active preset mapping (falling back to ``cad_prompted`` for ``auto``)."""
+        name = self.preset if preset_name is None else preset_name
+        if name == "auto":
+            return dict(self.presets.get("cad_prompted", self.presets.get("text_prompted", {})))
+        if name not in self.presets:
+            raise ConfigError(
+                f"Unknown detection preset {name!r}; expected one of {sorted(self.presets)} or 'auto'"
+            )
+        return dict(self.presets[name])
+
+
+@dataclass(frozen=True)
+class CadPromptedSettings:
+    """Tuned template-cropping, rendering, and scoring constants from ``defaults.yaml``."""
+
+    crop_padding: float
+    patch_fg_threshold: float
+    weight_cls: float
+    weight_patch: float
+    weight_geo: float
+    weight_shape_2d: float
+    geo_log_sigma: float
+    min_scale: float
+    max_scale: float
+    top_m_views: int
+    trim_fraction: float
+    vis_area_floor: float
+    vis_area_exponent: float
+    shape_ar_sigma: float
+    shape_fill_sigma: float
+    shape_border_relax: float
+    depth_mad_sigmas: float
+    depth_mad_floor_m: float
+    max_texture_side: int
+    dark_albedo_floor: float
+    max_cached_banks: int
+
+    def __post_init__(self) -> None:
+        for name in ("top_m_views", "max_texture_side", "max_cached_banks"):
+            ival = getattr(self, name)
+            if isinstance(ival, bool) or not isinstance(ival, int) or ival <= 0:
+                raise ValueError(f"{name} must be a positive integer, got {ival!r}")
+        for name in ("geo_log_sigma", "shape_ar_sigma", "shape_fill_sigma", "shape_border_relax", "depth_mad_sigmas"):
+            val = float(getattr(self, name))
+            if not math.isfinite(val) or val <= 0.0:
+                raise ValueError(f"{name} must be finite and > 0, got {val!r}")
+        for name in ("weight_cls", "weight_patch", "weight_geo", "weight_shape_2d", "depth_mad_floor_m"):
+            val = float(getattr(self, name))
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError(f"{name} must be finite and >= 0, got {val!r}")
+        for name in ("patch_fg_threshold", "vis_area_floor"):
+            val = float(getattr(self, name))
+            if not math.isfinite(val) or not (0.0 <= val <= 1.0):
+                raise ValueError(f"{name} must be finite and in [0, 1], got {val!r}")
+        if not math.isfinite(float(self.trim_fraction)) or not (0.0 < float(self.trim_fraction) <= 1.0):
+            raise ValueError(f"trim_fraction must be finite and in (0, 1], got {self.trim_fraction!r}")
+        if not math.isfinite(float(self.crop_padding)) or float(self.crop_padding) < 1.0:
+            raise ValueError(f"crop_padding must be finite and >= 1.0, got {self.crop_padding!r}")
+        if not math.isfinite(float(self.dark_albedo_floor)) or not (0.0 <= float(self.dark_albedo_floor) <= 255.0):
+            raise ValueError(f"dark_albedo_floor must be finite and in [0, 255], got {self.dark_albedo_floor!r}")
+        if not math.isfinite(float(self.vis_area_exponent)):
+            raise ValueError(f"vis_area_exponent must be finite, got {self.vis_area_exponent!r}")
+        min_s, max_s = float(self.min_scale), float(self.max_scale)
+        if not (math.isfinite(min_s) and math.isfinite(max_s) and 0.0 < min_s <= max_s):
+            raise ValueError(f"min_scale and max_scale must satisfy 0 < min_scale <= max_scale, got ({min_s!r}, {max_s!r})")
 
 
 @dataclass(frozen=True)
@@ -184,6 +258,8 @@ class RerankSettings:
     policy: str
     cutoff: float
     formula: str
+    pose_nms_mm: float = 0.0
+    overridden_keys: frozenset[str] = field(default_factory=frozenset)
 
 
 @dataclass(frozen=True)
@@ -288,6 +364,7 @@ class Settings:
     depth: DepthSettings
     validation: ValidationSettings
     models_dir: Path
+    cad_prompted: CadPromptedSettings = field(default_factory=lambda: DEFAULT_CAD_PROMPTED)
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:
@@ -388,6 +465,43 @@ def _resolve_path(value: Any, base_dir: Path) -> Path:
     return path if path.is_absolute() else (base_dir / path).resolve()
 
 
+def _reject_unknown_keys(
+    overrides: dict[str, Any],
+    defaults: dict[str, Any],
+    profile_path: Path,
+    prefix: tuple[str, ...],
+    top_defaults: dict[str, Any],
+) -> None:
+    """Recursively reject keys not present in ``defaults.yaml``."""
+    for key, val in overrides.items():
+        if key in defaults:
+            if isinstance(val, dict) and isinstance(defaults[key], dict):
+                _reject_unknown_keys(val, defaults[key], profile_path, (*prefix, key), top_defaults)
+            continue
+        path_label = " ".join(f"{part}:" for part in prefix)
+        if not prefix:
+            raise ConfigError(
+                f"{profile_path}: `overrides:` has no section {key!r}. "
+                f"Sections come from {DEFAULTS_PATH.name}: {', '.join(sorted(defaults))}."
+            )
+        elsewhere = (
+            sorted(
+                other
+                for other, block in top_defaults.items()
+                if isinstance(block, dict) and key in block
+            )
+            if len(prefix) == 1
+            else []
+        )
+        hint = (
+            f" It is a key of {' and '.join(elsewhere)}, so check the indentation -- a "
+            f"commented-out parent leaves the line attached to the section above it."
+            if elsewhere
+            else f" Keys of {'.'.join(prefix)}: {', '.join(sorted(defaults))}."
+        )
+        raise ConfigError(f"{profile_path}: `overrides: {path_label}` has no key {key!r}.{hint}")
+
+
 def _reject_unknown_overrides(overrides: dict[str, Any], defaults: dict[str, Any], profile_path: Path) -> None:
     """Refuse an `overrides:` key that `defaults.yaml` does not define.
 
@@ -402,42 +516,40 @@ def _reject_unknown_overrides(overrides: dict[str, Any], defaults: dict[str, Any
     a mistake rather than an extension point. Where the same key exists under a different section
     the message says so, because a misplaced key is far more common than an invented one.
     """
-    for section, values in overrides.items():
-        if section not in defaults:
-            raise ConfigError(
-                f"{profile_path}: `overrides:` has no section {section!r}. "
-                f"Sections come from {DEFAULTS_PATH.name}: {', '.join(sorted(defaults))}."
-            )
-        if not isinstance(values, dict) or not isinstance(defaults[section], dict):
-            continue
-        for key, val in values.items():
-            if key in defaults[section]:
-                if isinstance(val, dict) and isinstance(defaults[section][key], dict):
-                    for subkey in val:
-                        if subkey not in defaults[section][key]:
-                            raise ConfigError(
-                                f"{profile_path}: `overrides: {section}: {key}:` has no key {subkey!r}. "
-                                f"Keys of {section}.{key}: {', '.join(sorted(defaults[section][key]))}."
-                            )
-                continue
-            elsewhere = sorted(
-                other for other, block in defaults.items()
-                if isinstance(block, dict) and key in block
-            )
-            hint = (f" It is a key of {' and '.join(elsewhere)}, so check the indentation -- a "
-                    f"commented-out parent leaves the line attached to the section above it."
-                    if elsewhere else
-                    f" Keys of {section}: {', '.join(sorted(defaults[section]))}.")
-            raise ConfigError(
-                f"{profile_path}: `overrides: {section}:` has no key {key!r}.{hint}"
-            )
+    _reject_unknown_keys(overrides, defaults, profile_path, (), defaults)
+
+
+def resolve_rerank_overrides(
+    preset_map: Mapping[str, Any],
+    *,
+    fallback_formula: str,
+    fallback_cutoff: float,
+    fallback_pose_nms_mm: float,
+    overridden_keys: AbstractSet[str] = frozenset(),
+    use_preset: bool = True,
+) -> tuple[str, float, float]:
+    """Resolve ``(formula, cutoff, pose_nms_mm)`` honoring explicit overrides over preset defaults."""
+
+    def _pick(key: str, preset_key: str, fallback: Any, cast: Any) -> Any:
+        if key in overridden_keys or not use_preset or preset_key not in preset_map:
+            return cast(fallback)
+        return cast(preset_map[preset_key])
+
+    return (
+        _pick("formula", "rerank_formula", fallback_formula, str),
+        _pick("cutoff", "rerank_cutoff", fallback_cutoff, float),
+        _pick("pose_nms_mm", "pose_nms_mm", fallback_pose_nms_mm, float),
+    )
 
 
 def _algorithm_settings(
-    merged: dict[str, Any], profile_dir: Path, profile_path: Path
+    merged: dict[str, Any],
+    profile_dir: Path,
+    profile_path: Path,
+    overrides: dict[str, Any] | None = None,
 ) -> tuple[
     DetectionSettings, RerankSettings, RefinementSettings, PoseSettings,
-    GroundTruthSettings, DepthSettings, ValidationSettings,
+    GroundTruthSettings, DepthSettings, ValidationSettings, CadPromptedSettings,
 ]:
     """Build every non-dataset settings section from an already-merged mapping.
 
@@ -445,14 +557,48 @@ def _algorithm_settings(
     than growing a second copy of the same field mapping, which is the way the two would drift.
     `profile_path` is only ever used to name the file in an error message.
     """
+    overrides = overrides or {}
     try:
+        det_raw = merged["detection"]
+        det_overrides = overrides.get("detection") if isinstance(overrides.get("detection"), dict) else {}
+        det_preset_overrides = det_overrides.get("presets") if isinstance(det_overrides.get("presets"), dict) else {}
+        preset_name = str(det_raw.get("preset", "cad_prompted"))
+        presets_raw = {str(k): dict(v) for k, v in (det_raw.get("presets") or {}).items()}
         detection = DetectionSettings(
-            sam3_confidence_threshold=float(merged["detection"]["sam3_confidence_threshold"]),
+            sam3_confidence_threshold=float(det_raw["sam3_confidence_threshold"]),
+            preset=preset_name,
+            presets=presets_raw,
+            sam3_confidence_overridden="sam3_confidence_threshold" in det_overrides,
+            preset_confidence_overridden=frozenset(
+                str(k)
+                for k, v in det_preset_overrides.items()
+                if isinstance(v, dict) and "confidence_threshold" in v
+            ),
+        )
+        active_preset = detection.active_preset()
+        rerank_overrides = overrides.get("rerank") if isinstance(overrides.get("rerank"), dict) else {}
+        rerank_raw = merged["rerank"]
+        rerank_formula, rerank_cutoff, pose_nms_mm = resolve_rerank_overrides(
+            active_preset,
+            fallback_formula=rerank_raw["formula"],
+            fallback_cutoff=rerank_raw["cutoff"],
+            fallback_pose_nms_mm=rerank_raw.get("pose_nms_mm", 0.0),
+            overridden_keys=rerank_overrides.keys(),
+            use_preset=preset_name != "auto",
         )
         rerank = RerankSettings(
-            policy=str(merged["rerank"]["policy"]),
-            cutoff=float(merged["rerank"]["cutoff"]),
-            formula=str(merged["rerank"]["formula"]),
+            policy=str(rerank_raw["policy"]),
+            cutoff=rerank_cutoff,
+            formula=rerank_formula,
+            pose_nms_mm=pose_nms_mm,
+            overridden_keys=frozenset(rerank_overrides.keys()),
+        )
+        cp_raw = merged["cad_prompted"]
+        cad_prompted = CadPromptedSettings(
+            **{
+                f.name: (int if f.type in ("int", int) else float)(cp_raw[f.name])
+                for f in fields(CadPromptedSettings)
+            }
         )
         refinement = RefinementSettings(
             policy=str(merged["refinement"]["policy"]),
@@ -508,7 +654,7 @@ def _algorithm_settings(
     except (TypeError, ValueError) as exc:
         raise ConfigError(f"Bad value in {DEFAULTS_PATH} or {profile_path}: {exc}") from exc
 
-    return detection, rerank, refinement, pose, ground_truth, depth, validation
+    return detection, rerank, refinement, pose, ground_truth, depth, validation, cad_prompted
 
 
 @cache
@@ -551,8 +697,8 @@ def load_settings(config: str | Path | None = None, dataset: str | None = None) 
         regression=dict(profile.get("regression") or {}),
     )
 
-    detection, rerank, refinement, pose, ground_truth, depth, validation = _algorithm_settings(
-        merged, profile_dir, profile_path
+    detection, rerank, refinement, pose, ground_truth, depth, validation, cad_prompted = (
+        _algorithm_settings(merged, profile_dir, profile_path, overrides=overrides)
     )
     return Settings(
         dataset=dataset_profile,
@@ -564,6 +710,7 @@ def load_settings(config: str | Path | None = None, dataset: str | None = None) 
         ground_truth=ground_truth,
         depth=depth,
         validation=validation,
+        cad_prompted=cad_prompted,
     )
 
 
@@ -580,8 +727,8 @@ def defaults_only_settings() -> Settings:
     needs real dataset paths resolves a profile properly and fails loudly when it cannot.
     """
     defaults = _read_yaml(DEFAULTS_PATH)
-    detection, rerank, refinement, pose, ground_truth, depth, validation = _algorithm_settings(
-        defaults, CONFIG_DIR, DEFAULTS_PATH
+    detection, rerank, refinement, pose, ground_truth, depth, validation, cad_prompted = (
+        _algorithm_settings(defaults, CONFIG_DIR, DEFAULTS_PATH)
     )
     return Settings(
         dataset=DatasetProfile(
@@ -605,6 +752,7 @@ def defaults_only_settings() -> Settings:
         ground_truth=ground_truth,
         depth=depth,
         validation=validation,
+        cad_prompted=cad_prompted,
     )
 
 
@@ -627,36 +775,34 @@ def add_config_argument(parser: Any) -> None:
     )
 
 
-def preparse_config(argv: list[str] | None = None) -> str | None:
-    """Extract ``--config`` from argv before the real parser is built.
+def preparse_flag(flag: str, argv: list[str] | None = None) -> str | None:
+    """Return the last value passed for ``flag`` before ``--`` (matching ``argparse``)."""
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    prefix = f"{flag}="
+    found: str | None = None
+    idx = 0
+    while idx < len(tokens):
+        token = tokens[idx]
+        if token == "--":
+            break
+        if token == flag and idx + 1 < len(tokens):
+            found = tokens[idx + 1]
+            idx += 2
+            continue
+        if token.startswith(prefix):
+            found = token.split("=", 1)[1]
+        idx += 1
+    return found
 
-    The profile supplies the parser's own defaults, so it has to be known first. This scans for
-    ``--config VALUE`` and ``--config=VALUE`` and ignores everything else -- the real parser
-    still validates the full command line afterwards.
-    """
-    args = list(sys.argv[1:] if argv is None else argv)
-    for index, token in enumerate(args):
-        if token == "--config" and index + 1 < len(args):
-            return args[index + 1]
-        if token.startswith("--config="):
-            return token.split("=", 1)[1]
-    return None
+
+def preparse_config(argv: list[str] | None = None) -> str | None:
+    """Extract ``--config`` from argv before the real parser is built."""
+    return preparse_flag("--config", argv)
 
 
 def preparse_dataset(argv: list[str] | None = None) -> str | None:
-    """Extract ``--dataset`` from argv, for use only as a profile fallback.
-
-    Same scan as :func:`preparse_config`, and used only when neither ``--config`` nor the
-    environment variable resolved. The real parser still validates the value afterwards; a
-    dataset that names no profile simply leaves the fallback unused.
-    """
-    args = list(sys.argv[1:] if argv is None else argv)
-    for index, token in enumerate(args):
-        if token == "--dataset" and index + 1 < len(args):
-            return args[index + 1]
-        if token.startswith("--dataset="):
-            return token.split("=", 1)[1]
-    return None
+    """Extract ``--dataset`` from argv, for use only as a profile fallback."""
+    return preparse_flag("--dataset", argv)
 
 
 def settings_from_argv(argv: list[str] | None = None) -> Settings:
@@ -708,8 +854,15 @@ def active_settings() -> Settings:
 # --------------------------------------------------------------------------------------
 
 _DEFAULTS = _read_yaml(DEFAULTS_PATH)
+_DEFAULT_SETTINGS = defaults_only_settings()
 
+DEFAULT_DETECTION_PRESET = str(_DEFAULTS["detection"]["preset"])
+DEFAULT_DETECTION_PRESETS: dict[str, dict[str, Any]] = {
+    str(k): dict(v) for k, v in _DEFAULTS["detection"]["presets"].items()
+}
 DEFAULT_SAM3_CONFIDENCE_THRESHOLD = float(_DEFAULTS["detection"]["sam3_confidence_threshold"])
+DEFAULT_CAD_PROMPTED: CadPromptedSettings = _DEFAULT_SETTINGS.cad_prompted
+DEFAULT_POSE_NMS_MM = float(_DEFAULT_SETTINGS.rerank.pose_nms_mm)
 
 # The policy *identifiers* are enum-like constants, deliberately NOT read from YAML: they name
 # code paths, not tunable values. Keeping them separate from the DEFAULT_* below is what lets the
@@ -720,9 +873,9 @@ SOFT_GLOBAL_RERANK_POLICY = "soft_global_v1"
 NO_REFINEMENT_POLICY = "none"           # off: no CAD box-prompt refinement pass
 REPLACE_MID_NMS06_REFINEMENT_POLICY = "replace_mid_nms06"
 
-DEFAULT_RERANK_POLICY = str(_DEFAULTS["rerank"]["policy"])
-DEFAULT_RERANK_CUTOFF = float(_DEFAULTS["rerank"]["cutoff"])
-DEFAULT_RERANK_FORMULA = str(_DEFAULTS["rerank"]["formula"])
+DEFAULT_RERANK_POLICY = str(_DEFAULT_SETTINGS.rerank.policy)
+DEFAULT_RERANK_CUTOFF = float(_DEFAULT_SETTINGS.rerank.cutoff)
+DEFAULT_RERANK_FORMULA = str(_DEFAULT_SETTINGS.rerank.formula)
 
 # The canonical shape of `rerank.formula`. Parsed with a strict pattern rather than `eval`: this
 # string comes from a config file, and a scoring rule is not a place to execute arbitrary text.

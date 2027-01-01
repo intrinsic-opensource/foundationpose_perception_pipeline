@@ -48,12 +48,10 @@ REPO_ROOT = PIPELINE_ROOT.parent
 sys.path.insert(0, str(PIPELINE_ROOT / "src"))
 
 from foundationpose_perception_pipeline.config import (  # noqa: E402
-    DEFAULT_SAM3_RESOLUTION,
     FOUNDATIONPOSE_ROOT_DEFAULT,
     KEEP_ALL_RERANK_POLICY,
     NO_REFINEMENT_POLICY,
     add_config_argument,
-    rerank_weights_from_formula,
     settings_from_argv,
 )
 from foundationpose_perception_pipeline.dataset import image_path  # noqa: E402
@@ -91,7 +89,16 @@ inject_external_paths(REPO_ROOT, FOUNDATIONPOSE_ROOT_DEFAULT)
 
 from foundationpose_perception_pipeline.inference.config import InferenceConfig  # noqa: E402
 from foundationpose_perception_pipeline.inference.detect import (  # noqa: E402
+    add_detection_arguments,
+    add_rerank_arguments,
     base_text_state_from_prompt_state,
+    detection_models_dirs_from_args,
+    detection_options_from_args,
+    effective_preset_defaults,
+    explicit_args_from_namespace,
+    registered_detection_backends,
+    resolve_detection_backend,
+    resolve_inference_config,
 )
 from foundationpose_perception_pipeline.inference.pose import run_foundationpose_for_proposals  # noqa: E402
 from foundationpose_perception_pipeline.inference.refine import apply_sam3_refinement  # noqa: E402
@@ -109,6 +116,7 @@ from foundationpose_perception_pipeline.visualize import (  # noqa: E402
 def parse_args() -> argparse.Namespace:
     """Parse CLI arguments for inference-only execution."""
     settings = settings_from_argv()
+    preset_name, preset_defaults = effective_preset_defaults(settings)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     add_config_argument(parser)
     parser.add_argument("--dataset", required=True)
@@ -134,35 +142,14 @@ def parse_args() -> argparse.Namespace:
         help="Object names to look for. Omit to take the classes named in scene_gt.json, which "
              "is the only ground-truth read in this script.",
     )
-    parser.add_argument("--device", default="cuda", help="CUDA device for SAM3 and FoundationStereo ('cuda' or 'cuda:<id>').")
-    parser.add_argument(
-        "--resolution",
-        type=int,
-        choices=[DEFAULT_SAM3_RESOLUTION],
-        default=DEFAULT_SAM3_RESOLUTION,
-        help=f"Fixed SAM3 ONNX input size ({DEFAULT_SAM3_RESOLUTION}x{DEFAULT_SAM3_RESOLUTION}); retained for CLI compatibility.",
-    )
-    parser.add_argument("--confidence-threshold", type=float, default=settings.detection.sam3_confidence_threshold)
+    parser.add_argument("--device", default="cuda", help="CUDA device for detector and FoundationStereo ('cuda' or 'cuda:<id>').")
+    add_detection_arguments(parser, preset_name=preset_name, preset_defaults=preset_defaults)
     parser.add_argument("--sam3-refinement-policy", default=settings.refinement.policy)
     parser.add_argument("--refinement-low-miou", type=float, default=settings.refinement.low_miou)
     parser.add_argument("--refinement-high-miou", type=float, default=settings.refinement.high_miou)
     parser.add_argument("--refinement-nms-threshold", type=float, default=settings.refinement.nms_threshold)
     parser.add_argument("--proposal-selection-policy", default=settings.rerank.policy)
-    parser.add_argument("--rerank-cutoff", type=float, default=settings.rerank.cutoff)
-    # Weights come from the profile's `rerank.formula`; see run_pipeline.py for the reasoning.
-    rerank_weights = rerank_weights_from_formula(settings.rerank.formula)
-    parser.add_argument(
-        "--rerank-weight-sam-score", type=float, default=rerank_weights["weight_sam_score"]
-    )
-    parser.add_argument(
-        "--rerank-weight-render-mask-iou", type=float, default=rerank_weights["weight_render_mask_iou"]
-    )
-    parser.add_argument(
-        "--rerank-weight-render-box-iou", type=float, default=rerank_weights["weight_render_box_iou"]
-    )
-    parser.add_argument(
-        "--rerank-fp-score-divisor", type=float, default=rerank_weights["fp_score_divisor"]
-    )
+    add_rerank_arguments(parser, preset_defaults)
     parser.add_argument("--foundationpose-root", type=Path, default=FOUNDATIONPOSE_ROOT_DEFAULT)
     parser.add_argument("--fp-library", type=Path, default=None)
     parser.add_argument("--fp-refine-model-path", type=Path, default=None)
@@ -195,7 +182,6 @@ def parse_args() -> argparse.Namespace:
     add_backend_arguments(parser)
     add_source_arguments(parser)
     parser.add_argument("--collected-root", type=Path, default=settings.dataset.collected_depth_root)
-    parser.add_argument("--sam3-models-dir", type=Path, default=None, help="Directory containing exported SAM3 engines and vocabulary.")
     parser.add_argument(
         "--no-overlays",
         action="store_true",
@@ -256,8 +242,27 @@ def run_inference(args: argparse.Namespace) -> Path:
         )
     # Built once from the CLI; each stage then receives only its own section. Also validated
     # before any engine is built.
-    inference_config = InferenceConfig.from_args(args)
+    inference_config = InferenceConfig.from_args(args, presets=settings.detection.presets)
+    det_cfg = inference_config.detection
+    require_box_decoder = inference_config.refinement.policy != NO_REFINEMENT_POLICY
+    resolved_backend, seg_models_dir = resolve_detection_backend(
+        det_cfg.backend,
+        default_models_dir=settings.models_dir,
+        models_dir_overrides=detection_models_dirs_from_args(args),
+        options=det_cfg.options,
+        require_box_decoder=require_box_decoder,
+    )
 
+    inference_config = resolve_inference_config(
+        inference_config,
+        settings,
+        resolved_backend=resolved_backend,
+        explicit_args=explicit_args_from_namespace(args),
+        cli_options=detection_options_from_args(args),
+        backend_overridden=getattr(args, "segmentation_backend", None) is not None,
+    )
+    resolved_det_cfg = inference_config.detection
+    backend_entry = registered_detection_backends()[resolved_backend]
     _, refine_model, score_model = ensure_foundationpose_paths(args)
     pose_renderer = PoseRenderer(args.dataset_root, args.models_subdir)
     # Each resource registers its release the moment it exists, so a failure anywhere after it
@@ -266,7 +271,7 @@ def run_inference(args: argparse.Namespace) -> Path:
     with ExitStack() as setup:
         pose_registry = FoundationPoseRegistry(
             # Per-run by default, as documented: the SDK's engines are a run artifact and stay out
-            # of the shared stereo/SAM3 cache under models_dir.
+            # of the shared stereo/detector cache under models_dir.
             engine_cache_dir=(
                 args.fp_engine_cache_dir.expanduser()
                 if args.fp_engine_cache_dir is not None
@@ -280,13 +285,12 @@ def run_inference(args: argparse.Namespace) -> Path:
         )
         setup.callback(pose_registry.close)
 
-        from foundationpose_perception_pipeline.inference.sam3.trt_processor import Sam3TrtProcessor
-
-        processor = Sam3TrtProcessor(
-            models_dir=args.sam3_models_dir if args.sam3_models_dir is not None else settings.models_dir,
-            resolution=args.resolution,
+        processor = backend_entry.create(
+            resolved_det_cfg,
+            models_dir=seg_models_dir,
             device=args.device,
-            confidence_threshold=args.confidence_threshold,
+            settings=settings,
+            require_box_decoder=require_box_decoder,
         )
         setup.callback(processor.release)
         pose_estimator = PoseEstimator(
@@ -325,10 +329,22 @@ def run_inference(args: argparse.Namespace) -> Path:
             depth_result = {"depth_m": depth_m.astype(np.float32), "camera_matrix": camera_matrix}
 
             image = Image.open(image_path(dataset_dir, scene_id, 0, args.split)).convert("RGB")
+            rgb_w, rgb_h = image.size
             depth_h, depth_w = depth_m.shape
             depth_image_size = (depth_w, depth_h)
             pose_image_np = np.asarray(image.resize(depth_image_size, Image.Resampling.BILINEAR), dtype=np.uint8)
-            image_state = pose_estimator.begin_scene(image, depth_image_size)
+            camera_matrix_depth = camera_matrix.copy()
+            if (depth_w, depth_h) != (rgb_w, rgb_h):
+                camera_matrix_depth[0, :] *= depth_w / float(rgb_w)
+                camera_matrix_depth[1, :] *= depth_h / float(rgb_h)
+
+            scene_loop_started = time.perf_counter()
+            image_state = pose_estimator.begin_scene(
+                image,
+                depth_image_size,
+                depth_m=depth_m.astype(np.float32),
+                camera_matrix=camera_matrix_depth,
+            )
 
             specs = explicit_specs or object_specs_for_scene(
                 dataset_dir=dataset_dir,
@@ -341,10 +357,11 @@ def run_inference(args: argparse.Namespace) -> Path:
             target_dir.mkdir(parents=True, exist_ok=True)
             scene_predictions: list[dict[str, Any]] = []
 
-            scene_loop_started = time.perf_counter()
             for spec in specs:
                 target = _Target(dataset=args.dataset, scene_id=scene_id, im_id=0, obj_id=spec.obj_id)
-                raw_boxes, raw_scores, raw_masks, base_text_state = pose_estimator.propose(spec.prompt, image_state)
+                raw_boxes, raw_scores, raw_masks, base_text_state = pose_estimator.propose(
+                    spec.prompt, image_state, target=target
+                )
                 inference = pose_estimator.run_target(
                     config=inference_config,
                     target=target,
@@ -401,7 +418,7 @@ def run_inference(args: argparse.Namespace) -> Path:
                     ),
                     kept_indices=inference.kept_indices,
                     extra={
-                        "confidence_threshold": args.confidence_threshold,
+                        "confidence_threshold": inference_config.detection.confidence_threshold,
                         # Needed so evaluation can rasterize ground truth for a target that
                         # produced ZERO proposals -- otherwise its GT instances vanish from the
                         # denominator and recall is silently inflated.
@@ -503,11 +520,15 @@ def run_inference(args: argparse.Namespace) -> Path:
                 "dataset": args.dataset,
                 "scenes": scene_ids,
                 "objects": [spec.object_key for spec in explicit_specs] if explicit_specs else "from scene_gt.json",
+                "detection_preset": str(resolved_det_cfg.preset),
+                "segmentation_backend": str(resolved_backend),
+                **backend_entry.provenance(resolved_det_cfg, processor),
                 "sam3_refinement_policy": args.sam3_refinement_policy,
                 "proposal_selection_policy": args.proposal_selection_policy,
-                "rerank_cutoff": args.rerank_cutoff,
+                "rerank_cutoff": inference_config.selection.cutoff,
                 "rerank_formula": inference_config.selection.formula_text(),
-                "confidence_threshold": args.confidence_threshold,
+                "pose_nms_mm": inference_config.selection.pose_nms_mm,
+                "confidence_threshold": inference_config.detection.confidence_threshold,
                 "foundation_stereo_model": str(args.foundation_stereo_model) if args.foundation_stereo_model else None,
                 "foundation_stereo_max_width": args.foundation_stereo_max_width,
                 "foundation_stereo_fixed_height": args.foundation_stereo_fixed_height,

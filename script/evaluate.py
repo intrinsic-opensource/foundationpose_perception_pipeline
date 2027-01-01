@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import time
 from collections import defaultdict
@@ -69,6 +70,8 @@ from foundationpose_perception_pipeline.evaluation.report import (  # noqa: E402
     PipelineReportConfig,
     write_pipeline_outputs,
 )
+from foundationpose_perception_pipeline.inference.select import apply_pose_nms  # noqa: E402
+from foundationpose_perception_pipeline.pose import PoseRenderer  # noqa: E402
 
 
 class _PoseOnlyResult:
@@ -145,6 +148,13 @@ def parse_args() -> argparse.Namespace:
              "inference already made. Every proposal and its score is in predictions.jsonl, so "
              "this needs no GPU.",
     )
+    parser.add_argument(
+        "--pose-nms-mm",
+        type=float,
+        default=None,
+        help="Adaptive 3D pose NMS radius in mm when re-applying --rerank-cutoff (defaults to "
+             "`pose_nms_mm` recorded in inference_config.json, or 0.0; 0 disables).",
+    )
     return parser.parse_args()
 
 
@@ -176,6 +186,43 @@ def run_evaluation(args: argparse.Namespace) -> dict[str, Any]:
     predictions_path = run_dir / "predictions.jsonl"
     if not predictions_path.exists():
         raise SystemExit(f"No predictions.jsonl in {run_dir}. Run script/infer.py first.")
+
+    # What the run actually did, as recorded by inference. Loaded before the loop so
+    # `--rerank-cutoff` defaults to the run's recorded `pose_nms_mm`, and preferred over the
+    # profile wherever the two could disagree (e.g. `--rerank-weight-*` overrides).
+    inference_config: dict[str, Any] = {}
+    inference_config_path = run_dir / "inference_config.json"
+    if inference_config_path.exists():
+        try:
+            loaded_cfg = json.loads(inference_config_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            loaded_cfg = {}
+        if isinstance(loaded_cfg, dict):
+            inference_config = loaded_cfg
+
+    raw_pose_nms = getattr(args, "pose_nms_mm", None)
+    if raw_pose_nms is not None:
+        raw_pose_nms_f = float(raw_pose_nms)
+        if not math.isfinite(raw_pose_nms_f) or raw_pose_nms_f < 0.0:
+            raise ValueError(f"--pose-nms-mm must be finite and >= 0, got {raw_pose_nms!r}")
+        if args.rerank_cutoff is None:
+            print(
+                "warning: --pose-nms-mm was passed without --rerank-cutoff and will be ignored.",
+                file=sys.stderr,
+            )
+    saved_pose_nms = inference_config.get("pose_nms_mm")
+    pose_nms_mm = (
+        float(raw_pose_nms)
+        if raw_pose_nms is not None
+        else (0.0 if saved_pose_nms is None else float(saved_pose_nms))
+    )
+    if args.rerank_cutoff is not None and (not math.isfinite(pose_nms_mm) or pose_nms_mm < 0.0):
+        raise ValueError(f"--pose-nms-mm must be finite and >= 0, got {pose_nms_mm!r}")
+    pose_renderer = (
+        PoseRenderer(args.dataset_root, args.models_subdir)
+        if args.rerank_cutoff is not None and pose_nms_mm > 0.0
+        else None
+    )
 
     dataset_dir = args.dataset_root / args.dataset
     gt_renderer = GroundTruthRenderer(args.dataset_root, args.split, args.models_subdir)
@@ -252,16 +299,29 @@ def run_evaluation(args: argparse.Namespace) -> dict[str, Any]:
             min_visible_fraction=args.min_visible_fraction,
         )
 
-        # Re-apply the cutoff if asked, otherwise honour the selection inference made.
+        # Re-apply the cutoff (and 3D pose NMS) if asked, otherwise honour the selection inference made.
         proposals = record["proposals"]
+        filter_results = [_PoseOnlyResult(p.get("pose_row_major")) for p in proposals]
         if args.rerank_cutoff is None:
             kept_indices = list(record["kept_indices"])
         else:
-            kept_indices = [
-                int(p["pose_input_index"])
-                for p in proposals
-                if p.get("rerank_score") is not None and float(p["rerank_score"]) >= args.rerank_cutoff
-            ]
+            kept_positions = sorted(
+                (
+                    pos
+                    for pos, p in enumerate(proposals)
+                    if p.get("rerank_score") is not None and float(p["rerank_score"]) >= args.rerank_cutoff
+                ),
+                key=lambda pos: int(proposals[pos]["pose_input_index"]),
+            )
+            if pose_renderer is not None and len(kept_positions) > 1:
+                kept_positions, _ = apply_pose_nms(
+                    kept_positions,
+                    [dict(p) for p in proposals],
+                    filter_results,
+                    pose_nms_mm=pose_nms_mm,
+                    mesh_extents_mm=pose_renderer.mesh_extents_mm(record["dataset"], int(record["obj_id"])),
+                )
+            kept_indices = sorted(int(proposals[pos]["pose_input_index"]) for pos in kept_positions)
         kept_masks = pose_input_masks[kept_indices] if kept_indices else np.zeros((0, *pose_input_masks.shape[1:]), bool)
         pose_input_boxes = np.asarray(record["pose_input_boxes_xyxy"], dtype=np.float64)
         kept_boxes = pose_input_boxes[kept_indices] if kept_indices else np.zeros((0, 4), dtype=np.float64)
@@ -284,7 +344,6 @@ def run_evaluation(args: argparse.Namespace) -> dict[str, Any]:
             raise SystemExit(
                 f"--pose-match-threshold {args.pose_match_threshold} is not in --iou-thresholds {args.iou_thresholds}"
             )
-        filter_results = [_PoseOnlyResult(p.get("pose_row_major")) for p in proposals]
         matches = score_matched_poses(
             matches=f_mask_metrics[threshold_key]["matches"],
             kept_indices=kept_indices,
@@ -411,17 +470,6 @@ def run_evaluation(args: argparse.Namespace) -> dict[str, Any]:
             depth_rows.append(row)
             scoring_sec_by_scene[scene_id] += time.perf_counter() - depth_scoring_started
 
-    # What the run actually did, as recorded by inference. Preferred over the profile wherever
-    # the two could disagree: `--rerank-weight-*` can override the parsed formula for a single
-    # run, and a report that quoted the config string would then describe scoring that did not
-    # happen. infer.py writes `rerank_formula` from the SelectionConfig it really used.
-    inference_config: dict[str, Any] = {}
-    inference_config_path = run_dir / "inference_config.json"
-    if inference_config_path.exists():
-        try:
-            inference_config = json.loads(inference_config_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            inference_config = {}
     rerank_formula = inference_config.get("rerank_formula")
     rerank_formula_from_run = rerank_formula is not None
     if not rerank_formula_from_run:
@@ -437,13 +485,23 @@ def run_evaluation(args: argparse.Namespace) -> dict[str, Any]:
 
     config = PipelineReportConfig(
         dataset=args.dataset,
-        confidence_threshold=settings.detection.sam3_confidence_threshold,
+        confidence_threshold=float(
+            inference_config.get("confidence_threshold", settings.detection.sam3_confidence_threshold)
+        ),
         depth_source="foundationstereo",
         min_visible_fraction=args.min_visible_fraction,
         pose_match_threshold=args.pose_match_threshold,
-        sam3_refinement_policy=settings.refinement.policy,
-        proposal_selection_policy=settings.rerank.policy,
-        rerank_cutoff=args.rerank_cutoff if args.rerank_cutoff is not None else settings.rerank.cutoff,
+        sam3_refinement_policy=str(
+            inference_config.get("sam3_refinement_policy", settings.refinement.policy)
+        ),
+        proposal_selection_policy=str(
+            inference_config.get("proposal_selection_policy", settings.rerank.policy)
+        ),
+        rerank_cutoff=(
+            args.rerank_cutoff
+            if args.rerank_cutoff is not None
+            else float(inference_config.get("rerank_cutoff", settings.rerank.cutoff))
+        ),
         rerank_formula=rerank_formula,
         rerank_formula_from_run=rerank_formula_from_run,
         prompt_source="predictions.jsonl (recorded at inference time)",
