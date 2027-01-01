@@ -83,7 +83,7 @@ class GroundingDinoTrtProcessor:
         scores_raw = np.asarray(outputs[GROUNDING_DINO_IO.outputs[0]], dtype=np.float32).reshape(-1)
         boxes_raw = np.asarray(outputs[GROUNDING_DINO_IO.outputs[1]], dtype=np.float32).reshape(-1, 4)
 
-        keep = np.isfinite(scores_raw) & (scores_raw >= float(box_threshold))
+        keep = np.isfinite(scores_raw) & (scores_raw >= float(box_threshold)) & np.all(np.isfinite(boxes_raw), axis=1)
         if not np.any(keep):
             return np.zeros((0, 4), dtype=np.float32), np.zeros((0,), dtype=np.float32)
 

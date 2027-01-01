@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 from pathlib import Path
 
@@ -30,6 +31,8 @@ from foundationpose_perception_pipeline.inference.trt import (
 )
 from foundationpose_perception_pipeline.inference.trt_build import source_model_digest
 
+logger = logging.getLogger(__name__)
+
 
 def _compute_descriptor_id(
     source_path: Path,
@@ -39,10 +42,11 @@ def _compute_descriptor_id(
     patch_grid: int,
     descriptor_dim: int,
     engine_path: Path | None = None,
+    model_digest: str | None = None,
 ) -> str:
     """Derive a stable descriptor ID from precision, geometry, and the model digest."""
-    model_digest = source_model_digest(source_path, engine_path=engine_path)
-    payload = f"dinov2|{precision}|{crop_size}|{patch_grid}|{descriptor_dim}|{model_digest}"
+    digest = model_digest if model_digest is not None else source_model_digest(source_path, engine_path=engine_path)
+    payload = f"dinov2|{precision}|{crop_size}|{patch_grid}|{descriptor_dim}|{digest}"
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
@@ -108,9 +112,13 @@ class Dinov2TrtProcessor:
                 patch_grid=self.patch_grid,
                 descriptor_dim=self.descriptor_dim,
                 engine_path=getattr(self.engine, "engine_path", None),
+                model_digest=getattr(self.engine, "source_digest", None),
             )
         except Exception:
-            self.engine.release()
+            try:
+                release_resources(self.engine)
+            except Exception as rel_exc:  # noqa: BLE001 -- preserve root constructor error
+                logger.warning("Failed to release DINOv2 engine during rollback: %s", rel_exc)
             raise
 
     def encode_crops(self, crops: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

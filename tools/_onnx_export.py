@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import math
 import os
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
@@ -71,7 +72,7 @@ def verify_onnx_outputs(
     *,
     atol: float = DEFAULT_VERIFY_ATOL,
 ) -> None:
-    """Verify ONNX outputs (exact dtypes, bool equality, and numerical tolerance) with one ORT session."""
+    """Verify ONNX outputs (exact shapes, dtypes, bool equality, and finite tolerance) with one ORT session."""
     try:
         import onnxruntime as ort
     except ImportError as exc:
@@ -89,10 +90,17 @@ def verify_onnx_outputs(
         actual = session.run(out_list, feed)
         for name, ref_t, got in zip(out_list, expected, actual, strict=True):
             ref = ref_t.detach().cpu().numpy()
+            if got.shape != ref.shape:
+                raise RuntimeError(
+                    f"ONNX shape mismatch in {path.name}:{name} (case {case_idx}): {got.shape} != {ref.shape}"
+                )
             if got.dtype != ref.dtype:
                 raise RuntimeError(
                     f"ONNX dtype mismatch in {path.name}:{name} (case {case_idx}): {got.dtype} != {ref.dtype}"
                 )
+            if ref.size == 0:
+                print(f"[verify] {path.name}:{name} case={case_idx} shape={ref.shape} (empty)")
+                continue
             if ref.dtype == np.bool_:
                 if not np.array_equal(ref, got):
                     raise RuntimeError(
@@ -100,8 +108,10 @@ def verify_onnx_outputs(
                     )
                 continue
             max_diff = float(np.max(np.abs(ref.astype(np.float64) - got.astype(np.float64))))
-            if max_diff > atol:
-                raise RuntimeError(f"ONNX mismatch in {path.name}:{name} (case {case_idx}): {max_diff:.6g} > {atol}")
+            if not (math.isfinite(max_diff) and max_diff <= atol):
+                raise RuntimeError(
+                    f"ONNX mismatch in {path.name}:{name} (case {case_idx}): {max_diff:.6g} vs atol {atol}"
+                )
             print(f"[verify] {path.name}:{name} case={case_idx} max_abs_diff={max_diff:.3e} <= {atol}")
 
 

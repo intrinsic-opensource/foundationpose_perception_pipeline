@@ -195,8 +195,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     add_common_export_args(parser, include_device=False)
     parser.add_argument("--variant", choices=[v.value for v in GroundingDinoVariant], default=GroundingDinoVariant.BASE.value)
     parser.add_argument("--model-path", default=None, help="Optional local HuggingFace directory.")
-    parser.add_argument("--height", type=int, default=GROUNDING_DINO_INPUT_HW[0])
-    parser.add_argument("--width", type=int, default=GROUNDING_DINO_INPUT_HW[1])
     parser.add_argument("--prompt", default=DEFAULT_PROMPT)
     return parser
 
@@ -208,7 +206,6 @@ def main(argv: list[str] | None = None) -> None:
         variant=GroundingDinoVariant(args.variant),
         output_dir=out_dir,
         model_path=args.model_path,
-        input_hw=(args.height, args.width),
         prompt=args.prompt,
         skip_existing=args.skip_existing,
         verify=args.verify,

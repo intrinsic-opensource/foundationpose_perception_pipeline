@@ -5,9 +5,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
+import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -116,6 +120,87 @@ class Dinov2TrtProcessorTest(unittest.TestCase):
                 )
             expected_id = hashlib.sha256(b"dinov2|fp16|224|16|1024|deadbeef").hexdigest()
             self.assertEqual(id_fast, expected_id)
+
+    def test_uses_engine_source_digest_and_preserves_init_error_on_release_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            onnx_path = root / "dinov2_vits14.onnx"
+            onnx_path.write_bytes(b"v1")
+            fake = _FakeDinov2Engine(dim=384)
+            fake.source_digest = "pinned-engine-digest"  # type: ignore[attr-defined]
+
+            def _make_engine(*_args: object, **_kwargs: object) -> _FakeDinov2Engine:
+                onnx_path.write_bytes(b"v2-mutated-after-load")
+                return fake
+
+            with (
+                patch(
+                    "foundationpose_perception_pipeline.inference.dinov2.trt_processor.TRTEngine",
+                    side_effect=_make_engine,
+                ),
+                patch(
+                    "foundationpose_perception_pipeline.inference.dinov2.trt_processor.source_model_digest",
+                    side_effect=AssertionError("should reuse engine.source_digest"),
+                ),
+            ):
+                proc = Dinov2TrtProcessor(variant=Dinov2Variant.SMALL, models_dir=root)
+            expected = hashlib.sha256(b"dinov2|fp16|224|16|384|pinned-engine-digest").hexdigest()
+            self.assertEqual(proc.descriptor_id, expected)
+
+            bad = _FakeDinov2Engine(dim=384, num_patches=10)
+
+            def _fail_release() -> None:
+                raise RuntimeError("cuda teardown failed")
+
+            bad.release = _fail_release  # type: ignore[method-assign]
+            with (
+                patch(
+                    "foundationpose_perception_pipeline.inference.dinov2.trt_processor.TRTEngine",
+                    return_value=bad,
+                ),
+                self.assertLogs(
+                    "foundationpose_perception_pipeline.inference.dinov2.trt_processor",
+                    level="WARNING",
+                ) as logs,
+                self.assertRaisesRegex(ValueError, "square DINOv2 patch grid"),
+            ):
+                Dinov2TrtProcessor(variant=Dinov2Variant.SMALL, models_dir=root)
+            self.assertTrue(any("cuda teardown failed" in msg for msg in logs.output))
+
+    def test_verify_onnx_outputs_checks_shape_empty_and_finiteness(self) -> None:
+        import torch
+
+        tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from _onnx_export import verify_onnx_outputs
+
+        def _run(ref_arr: np.ndarray, got_arr: np.ndarray) -> None:
+            fake_ort = types.ModuleType("onnxruntime")
+            fake_ort.get_available_providers = lambda: ["CPUExecutionProvider"]  # type: ignore[attr-defined]
+            fake_ort.InferenceSession = lambda *_a, **_kw: types.SimpleNamespace(  # type: ignore[attr-defined]
+                run=lambda _names, _feed: [got_arr]
+            )
+            with (
+                patch.dict(sys.modules, {"onnxruntime": fake_ort}),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                verify_onnx_outputs(
+                    Path("m.onnx"),
+                    [((torch.zeros(1),), (torch.from_numpy(ref_arr.copy()),))],
+                    ["x"],
+                    ["y"],
+                    atol=1e-3,
+                )
+
+        _run(np.array([1.0, 2.0], np.float32), np.array([1.0, 2.0], np.float32))
+        _run(np.zeros((0, 4), np.float32), np.zeros((0, 4), np.float32))
+        with self.assertRaisesRegex(RuntimeError, "shape mismatch"):
+            _run(np.zeros((1, 4), np.float32), np.zeros((4,), np.float32))
+        with self.assertRaisesRegex(RuntimeError, "ONNX mismatch"):
+            _run(np.array([float("nan")], np.float32), np.array([float("nan")], np.float32))
+        with self.assertRaisesRegex(RuntimeError, "ONNX mismatch"):
+            _run(np.array([float("inf")], np.float32), np.array([float("inf")], np.float32))
 
 
 if __name__ == "__main__":
