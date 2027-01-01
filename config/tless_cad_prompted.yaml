@@ -1,0 +1,46 @@
+# Dataset profile for T-LESS (primesense test split, BOP19 subset) using `cad_prompted` detection.
+#
+# Keeps `config/tless.yaml` on `text_prompted` (with its SAM3-fitted negative `sam_score` rerank
+# override). Use this profile with:
+#
+#     ./.venv/bin/python script/run_pipeline.py --config tless_cad_prompted --dataset tless
+#
+# Only the single rerank cutoff is adjusted from `defaults.yaml` (`4.35 -> 5.3`) to filter
+# cross-class proposals among T-LESS's 30 near-identical white electrical parts; the `cad_prompted`
+# formula (`2 * sam_score + 4 * render_mask_iou + 1 * render_box_iou - fp_score / 30`) and 10 mm
+# adaptive 3D pose NMS are unchanged.
+
+dataset:
+  name: tless
+  root: ../../bop_adapted
+  glob: "tless"
+  split: test
+  base_camera_id: 0
+  models_subdir: models
+  models_eval_subdir: models_eval
+  collected_depth_root: ../../bop_adapted_depth
+  gt_cache_root: ../gt_cache
+
+output:
+  root: ../output
+  batch_subdir: batch_tless_cad_prompted
+
+# CAD-prompted detection matches directly against rendered CAD templates; no text prompts needed.
+prompts: {}
+
+regression:
+  clean_dataset: tless
+  clean_scenes: 8
+  occluded_dataset: null
+  occluded_scenes: 8
+
+overrides:
+  detection:
+    preset: cad_prompted
+  depth:
+    min_working_distance_m: 0.45
+    max_working_distance_m: 1.20
+  rerank:
+    # Selected via 4-fold source-scene CV across the 20 original T-LESS scenes (fold cutoffs
+    # 5.20-5.32) on Primesense sensor depth (56 adapted scenes, 384 visible GT).
+    cutoff: 5.3

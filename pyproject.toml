@@ -1,7 +1,7 @@
 [project]
 name = "foundationpose-perception-pipeline"
 version = "0.1.0"
-description = "depth -> SAM3 -> FoundationPose evaluation pipeline for BOP-format datasets"
+description = "depth -> segmentation -> FoundationPose evaluation pipeline for BOP-format datasets"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 license = "Apache-2.0"
@@ -19,9 +19,9 @@ dependencies = [
   "opencv-python<5",
   "scipy<1.16",
   "pyyaml>=6",
-  # Only `tools/export_sam3_to_onnx.py` imports torch -- every runtime stage is a TensorRT
+  # Only `tools/export_*.py` import torch -- every runtime stage is a TensorRT
   # engine. It stays a core dependency anyway; install the optional `export` extra (`onnx`)
-  # when running the exporter. Pinned exactly, not floored: these are the versions the
+  # when running the exporters. Pinned exactly, not floored: these are the versions the
   # exported engines were produced on, and a resolver left to its own devices picks a newer
   # torch with a different CUDA build.
   "torch==2.10.0",
@@ -63,6 +63,10 @@ dependencies = [
 #                   the sibling clone: `uv pip install -e ../sam3`. A bare `sam3` on PyPI is a
 #                   different package.
 # - FoundationPose  external checkout, injected via FOUNDATIONPOSE_ROOT / PYTHONPATH.
+# - trimesh         optional runtime dependency for loading textured/colored .glb/.gltf/.obj/.ply
+#                   CAD meshes in `cad_prompted` (install via `uv pip install --no-deps trimesh`,
+#                   or `uv pip install trimesh` while preserving the `numpy<2` pin). When absent, `cad_prompted` renders untextured gray meshes
+#                   from raw vertices/faces.
 #
 # CUDA-suffixed torch wheels are not on PyPI. The [tool.uv.index] block below points uv at the
 # cu130 index so `uv sync` resolves the +cu130 build matching TensorRT/FoundationPose CUDA 13

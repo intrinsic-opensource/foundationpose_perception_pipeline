@@ -50,7 +50,7 @@ For an existing environment, preserve the out-of-band SAM3 checkout (export-only
 uv sync --inexact
 ```
 
-Reuse an existing sibling SAM3 checkout (needed only for ONNX export, not inference); otherwise:
+Reuse an existing sibling SAM3 checkout (optional — needed only for exporting the `text_prompted` preset, not for the default `cad_prompted` preset or inference); otherwise:
 
 ```bash
 git clone https://github.com/facebookresearch/sam3 "$PIPELINE_PARENT/sam3"
@@ -108,14 +108,29 @@ The pipeline does not read the library's `.env`. It looks under `FOUNDATIONPOSE_
 If these move, use consistent `--fp-library`, `--fp-refine-model-path`, and
 `--fp-score-model-path` overrides. Changing `FP_WEIGHTS_DIR` alone does not update pipeline paths.
 
-## SAM3 ONNX export and box-decoder plugin
+## Segmentation ONNX export
 
 Install the optional `export` extra (`onnx`, required by PyTorch 2.10's `torch.onnx.export` even
-with `dynamo=False`), then export the four static batch-one ONNX graphs and copy
-`bpe_simple_vocab_16e6.txt.gz` into your model directory (requires a CUDA GPU):
+with `dynamo=False`):
 
 ```bash
 uv sync --inexact --extra export
+```
+
+For the default `cad_prompted` preset (Apache-2.0, no gated checkpoint), install `sam2` (with
+`SAM2_BUILD_CUDA=0 --no-build-isolation --no-deps`), `hydra-core`, `iopath`, and `transformers`,
+then export into your model directory:
+
+```bash
+./.venv/bin/python tools/export_grounding_dino_to_onnx.py --config <profile> --variant base
+./.venv/bin/python tools/export_sam2_to_onnx.py --config <profile> --variant large
+./.venv/bin/python tools/export_dinov2_to_onnx.py --config <profile> --variant large
+```
+
+For the optional `text_prompted` preset (requires a CUDA GPU and gated checkpoint), export the four static
+batch-one ONNX graphs and copy `bpe_simple_vocab_16e6.txt.gz` into your model directory:
+
+```bash
 ./.venv/bin/python tools/export_sam3_to_onnx.py --config <profile> --checkpoint /path/to/sam3.pt
 ```
 
