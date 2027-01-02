@@ -287,9 +287,9 @@ class TRTEngine:
                         plan_stat = st
                 if plan_bytes:
                     assert plan_stat is not None
+                    plan_sidecar = read_sidecar(self.engine_path)
                     self.engine = self._runtime.deserialize_cuda_engine(plan_bytes)
                     if self.engine is not None:
-                        plan_sidecar = read_sidecar(self.engine_path)
                         digest = plan_sidecar.get("model_sha256") if plan_sidecar is not None else None
                         if (
                             plan_sidecar is not None
@@ -299,7 +299,7 @@ class TRTEngine:
                             and plan_sidecar.get("plan_mtime_ns") == plan_stat.st_mtime_ns
                         ):
                             self.source_digest = digest
-                        elif not is_onnx:
+                        else:
                             self.source_digest = (
                                 f"stat:{self.engine_path.name}:{plan_stat.st_size}:{plan_stat.st_mtime_ns}"
                             )
