@@ -213,6 +213,9 @@ def register_detection_backend(backend: DetectionBackend) -> None:
 def _ensure_builtin_backends() -> None:
     if _BUILTINS_LOADED[0]:
         return
+    from foundationpose_perception_pipeline.inference.cad_prompted import (
+        backend as _cad_backend,  # noqa: F401
+    )
     from foundationpose_perception_pipeline.inference.sam3 import backend as _sam3_backend  # noqa: F401
 
     _BUILTINS_LOADED[0] = True
