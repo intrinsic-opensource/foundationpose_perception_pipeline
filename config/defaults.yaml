@@ -270,9 +270,9 @@ validation:
   # `--find-shift` output instead, which reports the best-fit pixel offset and names the cause.
   tolerance_mm: 2.0
   min_within_5mm: 0.95
-  # Offline rerank-cutoff sweep grid used by tools/sweep_rerank_cutoff.py. The entry
-  # 4.19446449798917 is intentionally identical to rerank.cutoff above: the tuned operating
-  # point sits inside its own sweep grid so the sweep reports it alongside its neighbours.
+  # Offline rerank-cutoff sweep grid used by tools/sweep_rerank_cutoff.py. Both shipped preset
+  # cutoffs (4.19446449798917 for `text_prompted` and 4.35 for `cad_prompted`) sit inside the grid
+  # so the sweep reports the tuned operating point alongside its neighbours.
   cutoffs:
     - -1.0e9
     - 0.0
@@ -288,6 +288,7 @@ validation:
     - 3.75
     - 4.0
     - 4.19446449798917
+    - 4.35
     - 4.5
     - 5.0
     - 5.5

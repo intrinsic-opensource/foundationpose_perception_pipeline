@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import cv2
@@ -38,9 +40,9 @@ from foundationpose_perception_pipeline.geometry import (
     read_binary_little_endian_ply,
     render_mask,
 )
+from foundationpose_perception_pipeline.inference.select import apply_pose_nms
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-CURRENT_CUTOFF = DEFAULT_RERANK_CUTOFF
 
 
 def parse_args() -> argparse.Namespace:
@@ -63,6 +65,22 @@ def parse_args() -> argparse.Namespace:
         default=settings.dataset.output_root / "rerank_cutoff_sweep.json",
     )
     return parser.parse_args()
+
+
+def recorded_selection(run_dir: Path) -> tuple[float, float]:
+    """Return ``(rerank_cutoff, pose_nms_mm)`` recorded in ``inference_config.json``, or defaults."""
+    try:
+        config = json.loads((run_dir / "inference_config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        config = {}
+    if not isinstance(config, dict):
+        config = {}
+    cutoff = config.get("rerank_cutoff")
+    pose_nms = config.get("pose_nms_mm")
+    return (
+        DEFAULT_RERANK_CUTOFF if cutoff is None else float(cutoff),
+        0.0 if pose_nms is None else float(pose_nms),
+    )
 
 
 def gt_boxes_for_scene(
@@ -94,9 +112,10 @@ def sweep_dataset(dataset: str, args: argparse.Namespace) -> dict[str, Any] | No
     results_path = args.results_root / dataset / "predictions.jsonl"
     if not results_path.exists():
         return None
+    _, pose_nms_mm = recorded_selection(results_path.parent)
     dataset_dir = args.dataset_root / dataset
     meshes: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-    scenes: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    scenes: list[tuple[np.ndarray, np.ndarray, np.ndarray, list[SimpleNamespace], tuple[float, float, float]]] = []
     gt_total = 0
     for line in results_path.open(encoding="utf-8"):
         record = json.loads(line)
@@ -110,24 +129,37 @@ def sweep_dataset(dataset: str, args: argparse.Namespace) -> dict[str, Any] | No
         gt_total += len(gt)
         boxes = np.asarray(record["pose_input_boxes_xyxy"], dtype=np.float64)
         scores = np.full(len(boxes), -np.inf)
+        poses = [SimpleNamespace(pose_row_major=None) for _ in boxes]
         # `predictions.jsonl` carries these as `proposals`, keyed on `pose_input_index`.
         for entry in record.get("proposals", []):
             index = entry.get("pose_input_index")
-            if index is not None and index < len(scores) and entry.get("rerank_score") is not None:
+            if index is not None and 0 <= index < len(scores) and entry.get("rerank_score") is not None:
                 scores[index] = entry["rerank_score"]
+                poses[index].pose_row_major = entry.get("pose_row_major")
         # Precompute the IoU matrix once; the cutoff only changes which rows survive.
         iou = np.zeros((len(boxes), len(gt)))
         for i, box in enumerate(boxes):
             for j, gt_box in enumerate(gt):
                 iou[i, j] = box_iou(box, gt_box)
-        scenes.append((iou, scores, gt))
+        verts = meshes[obj_id][0]
+        spans = np.sort(np.ptp(verts, axis=0)) if verts.size else np.zeros(3, dtype=np.float64)
+        scenes.append((iou, scores, gt, poses, (float(spans[0]), float(spans[1]), float(spans[2]))))
 
     rows = []
     for cutoff in args.cutoffs:
         tp = 0
         pred_count = 0
-        for iou, scores, gt in scenes:
+        for iou, scores, gt, poses, extents_mm in scenes:
             keep = np.nonzero(scores >= cutoff)[0]
+            if pose_nms_mm > 0.0 and len(keep) > 1:
+                keep_list, _ = apply_pose_nms(
+                    keep.tolist(),
+                    [{"rerank_score": float(s)} for s in scores],
+                    poses,
+                    pose_nms_mm=pose_nms_mm,
+                    mesh_extents_mm=extents_mm,
+                )
+                keep = np.asarray(keep_list, dtype=np.int64)
             pred_count += len(keep)
             if len(keep) == 0 or len(gt) == 0:
                 continue
@@ -161,6 +193,9 @@ def main() -> None:
     if not datasets:
         raise SystemExit(f"No datasets with predictions.jsonl under {args.results_root}")
 
+    current = {name: recorded_selection(args.results_root / name)[0] for name in datasets}
+    args.cutoffs = sorted({*args.cutoffs, *(c for c in current.values() if math.isfinite(c))})
+
     all_results = []
     print(f"{'ds':>7} {'GT':>5} {'best F1 @':>10} {'F1':>6} {'best F2 @':>10} {'F2':>6}"
           f" {'cur R':>6} {'cur F1':>7} {'dR@2.5':>7}")
@@ -173,12 +208,14 @@ def main() -> None:
         rows = result["rows"]
         best_f1 = max(rows, key=lambda r: r["f1"])
         best_f2 = max(rows, key=lambda r: r["f2"])
-        cur = next(r for r in rows if abs(r["cutoff"] - CURRENT_CUTOFF) < 1e-9)
+        cur = next((r for r in rows if abs(r["cutoff"] - current[dataset]) < 1e-9), None)
+        cur_recall = cur["recall"] if cur is not None else float("nan")
+        cur_f1 = cur["f1"] if cur is not None else float("nan")
         at25 = next((r for r in rows if abs(r["cutoff"] - 2.5) < 1e-9), None)
-        drecall = (at25["recall"] - cur["recall"]) if at25 else float("nan")
+        drecall = (at25["recall"] - cur_recall) if at25 is not None else float("nan")
         print(
             f"{dataset:>7} {result['gt_instances']:>5} {best_f1['cutoff']:>10.2f} {best_f1['f1']:>6.3f}"
-            f" {best_f2['cutoff']:>10.2f} {best_f2['f2']:>6.3f} {cur['recall']:>6.3f} {cur['f1']:>7.3f}"
+            f" {best_f2['cutoff']:>10.2f} {best_f2['f2']:>6.3f} {cur_recall:>6.3f} {cur_f1:>7.3f}"
             f" {drecall:>+7.3f}",
             flush=True,
         )
@@ -191,6 +228,8 @@ def main() -> None:
     print("\n=== pooled over all datasets ===")
     print(f"{'cutoff':>10} {'preds':>7} {'TP':>6} {'precision':>10} {'recall':>8} {'F1':>7} {'F2':>7}")
     gt_all = sum(r["gt_instances"] for r in all_results)
+    unique_current = {current[r["dataset"]] for r in all_results if math.isfinite(current[r["dataset"]])}
+    shared_current = next(iter(unique_current)) if len(unique_current) == 1 else None
     pooled = []
     for index, cutoff in enumerate(args.cutoffs):
         tp = sum(r["rows"][index]["tp"] for r in all_results)
@@ -200,7 +239,12 @@ def main() -> None:
         f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
         f2 = 5 * precision * recall / (4 * precision + recall) if precision + recall else 0.0
         pooled.append((cutoff, f1, f2))
-        tag = "  <- current" if abs(cutoff - CURRENT_CUTOFF) < 1e-9 else ("  <- no rerank" if cutoff < -1e8 else "")
+        if shared_current is not None and abs(cutoff - shared_current) < 1e-9:
+            tag = "  <- current"
+        elif cutoff < -1e8:
+            tag = "  <- no rerank"
+        else:
+            tag = ""
         print(f"{cutoff:>10.2f} {preds:>7} {tp:>6} {precision:>10.3f} {recall:>8.3f} {f1:>7.3f} {f2:>7.3f}{tag}")
     print(f"\npooled best F1 @ {max(pooled, key=lambda p: p[1])[0]:.2f}"
           f"   pooled best F2 @ {max(pooled, key=lambda p: p[2])[0]:.2f}")

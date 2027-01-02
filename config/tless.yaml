@@ -141,8 +141,8 @@ regression:
 overrides:
   detection:
     # Pinned to `text_prompted` because the `rerank:` formula below was fitted specifically for SAM3
-    # (negative `sam_score` weight). Pass `--detection-preset cad_prompted` to evaluate T-LESS with
-    # CAD-prompted detection instead.
+    # (negative `sam_score` weight). Pass `--config tless_cad_prompted` (or
+    # `--detection-preset cad_prompted`) to evaluate T-LESS with CAD-prompted detection instead.
     preset: text_prompted
   depth:
     # MEASURED. GT object centres span 0.652-0.921 m. Swept over 8 scenes against T-LESS's own

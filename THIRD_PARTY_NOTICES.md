@@ -173,15 +173,21 @@ Apache-2.0 license. Code and weights are licensed separately for every one of th
 | Component | Code | Weights / checkpoint |
 |---|---|---|
 | FoundationPose Inference Library | Apache-2.0, public on [GitHub](https://github.com/nvidia-isaac/foundation-pose-inference-library) | separate Hugging Face artifact — the [model page](https://huggingface.co/nvidia/foundationpose)'s terms, not Apache-2.0 |
-| SAM3 | `LicenseRef-Meta-SAM` (Meta's SAM License, not OSI-approved) | same license; the checkpoint is gated — request access at <https://huggingface.co/facebook/sam3> |
+| SAM3 (default `text_prompted` preset) | `LicenseRef-Meta-SAM` (Meta's custom SAM License, not OSI-approved) | same license; the checkpoint is gated, request access at <https://huggingface.co/facebook/sam3> |
+| Grounding-DINO (optional `cad_prompted`) | Apache-2.0, Hugging Face `transformers` (export only) | Apache-2.0, public on Hugging Face ([`IDEA-Research/grounding-dino-base`](https://huggingface.co/IDEA-Research/grounding-dino-base), [`IDEA-Research/grounding-dino-tiny`](https://huggingface.co/IDEA-Research/grounding-dino-tiny)) |
+| SAM 2.1 (optional `cad_prompted`) | Apache-2.0, public on [GitHub](https://github.com/facebookresearch/sam2) (export only) | Apache-2.0, public Meta checkpoints (`sam2.1_hiera_large.pt`, `sam2.1_hiera_tiny.pt`) |
+| DINOv2 (optional `cad_prompted`) | Apache-2.0, public on [GitHub](https://github.com/facebookresearch/dinov2) / Hugging Face `transformers` (export only) | Apache-2.0, public on Hugging Face ([`facebook/dinov2-large`](https://huggingface.co/facebook/dinov2-large), [`facebook/dinov2-small`](https://huggingface.co/facebook/dinov2-small)) |
 | FoundationStereo (TAO `deployable_*`) | executed as a TensorRT engine; no source is imported | separate Hugging Face artifact — the [model page](https://huggingface.co/nvidia/c-foundationstereo-s)'s terms |
 
-No upstream SAM3 source code is copied or vendored in this repository: `tools/export_sam3_to_onnx.py`
-invokes the user's separately installed `sam3` checkout with scoped zero-length tracing wrappers.
-Runtime uses the exported ONNX graphs (or compiled TensorRT plans) and the copied BPE vocabulary
-(`bpe_simple_vocab_16e6.txt.gz`), none of which are redistributed in this repository.
-Exporting or compiling model artifacts does not replace their upstream terms — this repository's
-Apache-2.0 license does not cover exported SAM3 ONNX files, TensorRT plans, or the copied
+No upstream Grounding-DINO, SAM 2.1, DINOv2, or SAM3 source code is copied or vendored in this repository:
+`tools/export_grounding_dino_to_onnx.py`, `tools/export_sam2_to_onnx.py`, `tools/export_dinov2_to_onnx.py`,
+and `tools/export_sam3_to_onnx.py`
+invoke the user's separately installed export-only packages with lightweight tracing wrappers.
+Runtime uses only the exported ONNX graphs (or compiled TensorRT plans) — plus the copied BPE
+vocabulary (`bpe_simple_vocab_16e6.txt.gz`) when running the default `text_prompted` preset, none of which
+are redistributed in this repository.
+Exporting or compiling model artifacts does not replace their upstream terms: this repository's
+Apache-2.0 license does not cover exported ONNX files, TensorRT plans, or the copied
 vocabulary. Section 8 of [README.md](README.md) covers these artifacts.
 
 Use of this pipeline may rely on third party components or models that you must download

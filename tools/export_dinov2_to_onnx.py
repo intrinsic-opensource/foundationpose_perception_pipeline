@@ -95,7 +95,7 @@ def export_dinov2_model(
     try:
         from transformers import AutoModel
     except ImportError as exc:
-        raise SystemExit("transformers is required for DINOv2 export: `uv pip install transformers`.") from exc
+        raise SystemExit("transformers is required for DINOv2 export: `uv pip install transformers==5.25.0`.") from exc
 
     spec = DINOV2_SPECS[variant]
     if model_path is not None:

@@ -50,7 +50,7 @@ For an existing environment, preserve the out-of-band SAM3 checkout (export-only
 uv sync --inexact
 ```
 
-Reuse an existing sibling SAM3 checkout (needed only for ONNX export, not inference); otherwise:
+Reuse an existing sibling SAM3 checkout (needed for exporting the default `text_prompted` preset, not for inference or the optional `cad_prompted` preset); otherwise:
 
 ```bash
 git clone https://github.com/facebookresearch/sam3 "$PIPELINE_PARENT/sam3"
@@ -108,15 +108,38 @@ The pipeline does not read the library's `.env`. It looks under `FOUNDATIONPOSE_
 If these move, use consistent `--fp-library`, `--fp-refine-model-path`, and
 `--fp-score-model-path` overrides. Changing `FP_WEIGHTS_DIR` alone does not update pipeline paths.
 
-## SAM3 ONNX export and box-decoder plugin
+## Segmentation ONNX export
 
 Install the optional `export` extra (`onnx`, required by PyTorch 2.10's `torch.onnx.export` even
-with `dynamo=False`), then export the four static batch-one ONNX graphs and copy
-`bpe_simple_vocab_16e6.txt.gz` into your model directory (requires a CUDA GPU):
+with `dynamo=False`):
 
 ```bash
 uv sync --inexact --extra export
+```
+
+For the default `text_prompted` preset (requires a CUDA GPU and gated checkpoint), export the four
+static batch-one ONNX graphs and copy `bpe_simple_vocab_16e6.txt.gz` into your model directory:
+
+```bash
 ./.venv/bin/python tools/export_sam3_to_onnx.py --config <profile> --checkpoint /path/to/sam3.pt
+```
+
+For the optional `cad_prompted` preset (Apache-2.0, no gated checkpoint), install the export-only
+upstream packages (preferably in a separate venv so `numpy`/`torch` pins stay intact, passing
+`numpy==1.26.4` to match `uv.lock`):
+
+```bash
+SAM2_BUILD_CUDA=0 uv pip install --no-build-isolation --no-deps \
+  "git+https://github.com/facebookresearch/sam2.git@2b90b9f5ceec907a1c18123530e92e794ad901a4"
+uv pip install hydra-core==1.3.8 iopath==0.1.10 transformers==5.25.0 numpy==1.26.4
+```
+
+Then export into your model directory:
+
+```bash
+./.venv/bin/python tools/export_grounding_dino_to_onnx.py --config <profile> --variant base
+./.venv/bin/python tools/export_sam2_to_onnx.py --config <profile> --variant large
+./.venv/bin/python tools/export_dinov2_to_onnx.py --config <profile> --variant large
 ```
 
 `sam3_box_decoder.onnx` uses `ai.onnx::RoiAlign`, which requires `libnvinfer_vc_plugin.so.10`
