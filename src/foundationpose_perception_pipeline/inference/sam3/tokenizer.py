@@ -35,8 +35,7 @@ import ftfy
 import numpy as np
 import regex as re
 
-#: Vocabulary shipped with SAM3 and copied next to the exported engines during ONNX export.
-BPE_VOCAB_FILENAME: str = "bpe_simple_vocab_16e6.txt.gz"
+from foundationpose_perception_pipeline.inference.models import BPE_VOCAB_FILENAME
 
 DEFAULT_CONTEXT_LENGTH: int = 32
 BPE_VOCAB_SIZE: int = 49152

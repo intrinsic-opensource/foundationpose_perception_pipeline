@@ -416,6 +416,29 @@ class TrtBuildCacheTest(unittest.TestCase):
         self.assertIn("RoiAlign", str(ctx.exception))
         self.assertIn("tensorrt-lean-cu13-libs==10.16.1.11", str(ctx.exception))
 
+    def test_publish_plan_records_plan_size_and_mtime_for_source_model_digest(self) -> None:
+        onnx = self.root / "m.onnx"
+        onnx.write_bytes(b"v1")
+        fake_trt, _ = _make_fake_trt(serialized=b"PLAN-DATA")
+        with (
+            patch.dict(sys.modules, {"tensorrt": fake_trt}),
+            patch.object(trt_build, "_environment", return_value=("10.16.1.11", "TestGPU")),
+        ):
+            plan = trt_build.build_cached_engine(onnx, models_dir=self.root)
+        st = plan.stat()
+        sidecar = trt_build.read_sidecar(plan)
+        assert sidecar is not None
+        self.assertEqual(sidecar["plan_size"], st.st_size)
+        self.assertEqual(sidecar["plan_mtime_ns"], st.st_mtime_ns)
+        self.assertEqual(trt_build.source_model_digest(plan, engine_path=plan), sidecar["model_sha256"])
+
+        os.utime(plan, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+        st2 = plan.stat()
+        self.assertEqual(
+            trt_build.source_model_digest(plan, engine_path=plan),
+            f"stat:{plan.name}:{st2.st_size}:{st2.st_mtime_ns}",
+        )
+
     def test_models_dir_default_ignores_sys_argv_and_uses_prefixed_env(self) -> None:
         custom = self.root / "custom_models"
         with (

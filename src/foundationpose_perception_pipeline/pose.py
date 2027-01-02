@@ -49,15 +49,30 @@ class PoseRenderer:
         self.models_subdir = models_subdir
         self.mesh_cache: dict[tuple[str, int], tuple[np.ndarray, np.ndarray]] = {}
 
+    def mesh_path(self, dataset: str, obj_id: int) -> Path:
+        """Return the CAD mesh path for one dataset/object pair.
+
+        Subclass hook; ``mesh()`` reads binary little-endian PLY, so subclasses
+        returning another format must override ``mesh()`` as well.
+        """
+        return self.dataset_root / dataset / self.models_subdir / f"obj_{obj_id:06d}.ply"
+
     def mesh(self, dataset: str, obj_id: int) -> tuple[np.ndarray, np.ndarray]:
         """Load and cache the render mesh for one dataset/object pair."""
         from foundationpose_perception_pipeline.geometry import read_binary_little_endian_ply
 
         key = (dataset, obj_id)
         if key not in self.mesh_cache:
-            path = self.dataset_root / dataset / self.models_subdir / f"obj_{obj_id:06d}.ply"
-            self.mesh_cache[key] = read_binary_little_endian_ply(path)
+            self.mesh_cache[key] = read_binary_little_endian_ply(self.mesh_path(dataset, obj_id))
         return self.mesh_cache[key]
+
+    def mesh_extents_mm(self, dataset: str, obj_id: int) -> tuple[float, float, float]:
+        """Return sorted axis-aligned bounding-box extents in millimetres."""
+        vertices, _ = self.mesh(dataset, obj_id)
+        if vertices.size == 0:
+            return (0.0, 0.0, 0.0)
+        spans = np.sort(np.ptp(vertices, axis=0))
+        return (float(spans[0]), float(spans[1]), float(spans[2]))
 
     def render_mask_from_pose(
         self,
@@ -102,6 +117,7 @@ class FoundationPoseRegistry:
         self.device_id = device_id
         self.prepare_batch = prepare_batch
         self.estimators: dict[tuple[str, int, int, int], Any] = {}
+        self._library: Any | None = None
 
     def close(self) -> None:
         """Close all cached estimators and clear the registry."""
@@ -116,10 +132,15 @@ class FoundationPoseRegistry:
     def get(self, dataset_root: Path, dataset: str, obj_id: int, image_size: tuple[int, int]) -> Any:
         """Create or reuse a single-object FoundationPose estimator for one image size."""
         from foundation_pose_nvidia import Estimator, EstimatorOptions, RuntimeConfig
+        from foundation_pose_nvidia.bindings import load_library
 
         width, height = image_size
         key = (dataset, obj_id, width, height)
         if key not in self.estimators:
+            if self._library is None:
+                # Reuse one ctypes handle across estimator recreations so `load_library()`
+                # does not re-bind ctypes argtypes and reprint the build banner per target.
+                self._library = load_library(print_build_info=True)
             cad_path = dataset_root / dataset / self.models_subdir / f"obj_{obj_id:06d}.ply"
             options = EstimatorOptions.from_env(
                 cad_path,
@@ -149,7 +170,9 @@ class FoundationPoseRegistry:
                 mesh_unit_scale=0.001,
             )
             config = RuntimeConfig(max_image_width=width, max_image_height=height)
-            self.estimators[key] = Estimator(options, config, prepare_batch=self.prepare_batch)
+            self.estimators[key] = Estimator(
+                options, config, library=self._library, prepare_batch=self.prepare_batch
+            )
         return self.estimators[key]
 
 
