@@ -12,6 +12,8 @@ their scores. That is what makes an offline cutoff sweep possible without re-run
 
 from __future__ import annotations
 
+import math
+from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -59,11 +61,57 @@ def proposal_rerank_row(
         "formula": rerank_formula_text(config),
     }
 
+def apply_pose_nms(
+    kept_indices: list[int],
+    rows: list[dict[str, Any]],
+    filter_results: Sequence[Any],
+    *,
+    pose_nms_mm: float,
+    mesh_extents_mm: tuple[float, float, float] | None,
+) -> tuple[list[int], float]:
+    """Deduplicate surviving poses whose 3D translations fall within an adaptive radius."""
+    radius_mm = float(pose_nms_mm)
+    if mesh_extents_mm is not None:
+        min_ext = float(min(mesh_extents_mm))
+        if min_ext > 0.0:
+            radius_mm = min(radius_mm, 0.5 * min_ext)
+    if radius_mm <= 0.0 or len(kept_indices) <= 1:
+        return kept_indices, radius_mm
+
+    def _sort_key(idx: int) -> tuple[int, float]:
+        raw = rows[idx]["rerank_score"]
+        if raw is not None:
+            val = float(raw)
+            if math.isfinite(val):
+                return (1, val)
+        return (0, 0.0)
+
+    order = sorted(kept_indices, key=_sort_key, reverse=True)
+    surviving: list[int] = []
+    centers_mm: list[np.ndarray] = []
+    radius_sq = radius_mm * radius_mm
+    for idx in order:
+        pose_rm = filter_results[idx].pose_row_major
+        if pose_rm is None or len(pose_rm) != 16:
+            surviving.append(idx)
+            continue
+        t_mm = np.array([pose_rm[3], pose_rm[7], pose_rm[11]], dtype=np.float64) * 1000.0
+        if any(float(np.dot(t_mm - kept_t, t_mm - kept_t)) < radius_sq for kept_t in centers_mm):
+            rows[idx]["selected"] = False
+            rows[idx]["suppressed_by_pose_nms"] = True
+            continue
+        surviving.append(idx)
+        centers_mm.append(t_mm)
+    surviving.sort()
+    return surviving, radius_mm
+
+
 def select_proposals(
     *,
     scores: np.ndarray,
     filter_results: list[PoseFilterResult],
     config: SelectionConfig,
+    mesh_extents_mm: tuple[float, float, float] | None = None,
 ) -> tuple[list[int], list[dict[str, Any]], dict[str, Any]]:
     """Select proposal indices according to the configured post-pose policy."""
     if config.policy == KEEP_ALL_RERANK_POLICY:
@@ -104,10 +152,26 @@ def select_proposals(
             kept_indices.append(pred_index)
         rows.append(row)
 
+    pose_nms_suppressed = 0
+    effective_pose_nms_mm = 0.0
+    if config.pose_nms_mm > 0.0 and len(kept_indices) > 1:
+        before_nms = len(kept_indices)
+        kept_indices, effective_pose_nms_mm = apply_pose_nms(
+            kept_indices,
+            rows,
+            filter_results,
+            pose_nms_mm=config.pose_nms_mm,
+            mesh_extents_mm=mesh_extents_mm,
+        )
+        pose_nms_suppressed = before_nms - len(kept_indices)
+
     return kept_indices, rows, {
         "policy": config.policy,
         "formula": rerank_formula_text(config),
         "cutoff": float(config.cutoff),
+        "pose_nms_mm": float(config.pose_nms_mm),
+        "effective_pose_nms_mm": float(effective_pose_nms_mm),
+        "pose_nms_suppressed_count": pose_nms_suppressed,
         "selected_count": len(kept_indices),
         "eligible_count": sum(1 for row in rows if row["eligible"]),
     }

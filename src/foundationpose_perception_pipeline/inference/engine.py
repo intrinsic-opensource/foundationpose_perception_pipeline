@@ -24,6 +24,7 @@ from typing import Any
 import numpy as np
 
 from foundationpose_perception_pipeline.inference.config import InferenceConfig
+from foundationpose_perception_pipeline.inference.detect import as_scene_detector
 
 
 @dataclass
@@ -83,6 +84,7 @@ class PoseEstimator:
         retain_pose_context: bool = False,
     ) -> None:
         self.processor = processor
+        self._detector = as_scene_detector(processor)
         self.pose_registry = pose_registry
         self.pose_renderer = pose_renderer
         self.dataset_root = dataset_root
@@ -106,10 +108,17 @@ class PoseEstimator:
         self.pose_registry.close()
         gc.collect()
 
-    def begin_scene(self, image: Any, depth_image_size: tuple[int, int]) -> dict[str, Any]:
+    def begin_scene(
+        self,
+        image: Any,
+        depth_image_size: tuple[int, int],
+        *,
+        depth_m: np.ndarray | None = None,
+        camera_matrix: np.ndarray | None = None,
+    ) -> dict[str, Any]:
         """Prepare for a new scene: size-check the pose context, embed the image once.
 
-        The SAM3 image embedding is computed once per scene and reused by every target in it,
+        The scene image embedding is computed once per scene and reused by every target in it,
         which is why this is a separate call rather than part of `run_target`.
         """
         if self._active_pose_image_size != depth_image_size:
@@ -117,7 +126,7 @@ class PoseEstimator:
             self._active_pose_image_size = depth_image_size
         if not self._retain_pose_context:
             self._active_target_obj_id = None
-        return dict(self.processor.set_image(image))
+        return dict(self._detector.encode_scene(image, depth_m=depth_m, camera_matrix=camera_matrix))
 
     def end_scene(self) -> None:
         """Release everything held for the scene just finished.
@@ -153,10 +162,20 @@ class PoseEstimator:
             self._release()
             return self.pose_registry.get(self.dataset_root, target.dataset, target.obj_id, depth_image_size)
 
-    def propose(self, prompt: str, image_state: dict[str, Any]) -> tuple[np.ndarray, np.ndarray, np.ndarray, Any]:
-        """Run SAM3 for one text prompt against the scene's cached image embedding."""
-        prompt_state = dict(image_state)
-        prompt_state = self.processor.set_text_prompt(prompt=prompt, state=prompt_state)
+    def propose(
+        self,
+        prompt: str,
+        image_state: dict[str, Any],
+        *,
+        target: Any | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, Any]:
+        """Generate proposals for one target against the scene's cached image embedding."""
+        prompt_state = self._detector.detect_target(
+            prompt=prompt,
+            target=target,
+            pose_renderer=self.pose_renderer,
+            state=dict(image_state),
+        )
         return (
             prompt_state["boxes"],
             prompt_state["scores"],
@@ -214,7 +233,7 @@ class PoseEstimator:
             sam3_refinement_candidates,
         ) = self._apply_refinement(
             config=config.refinement,
-            processor=self.processor,
+            processor=self._detector,
             image=image,
             target=target,
             camera_matrix_rgb=camera_matrix,
@@ -241,9 +260,20 @@ class PoseEstimator:
                 n_hypotheses=config.pose.n_hypotheses,
             )
 
-        kept_indices, rerank_rows, selection_summary = self._select_proposals(
-            scores=pose_input_scores, filter_results=filter_results, config=config.selection
-        )
+        select_kwargs: dict[str, Any] = {
+            "scores": pose_input_scores,
+            "filter_results": filter_results,
+            "config": config.selection,
+        }
+        if (
+            getattr(config.selection, "pose_nms_mm", 0.0) > 0.0
+            and self.pose_renderer is not None
+            and hasattr(self.pose_renderer, "mesh_extents_mm")
+        ):
+            select_kwargs["mesh_extents_mm"] = self.pose_renderer.mesh_extents_mm(
+                target.dataset, target.obj_id
+            )
+        kept_indices, rerank_rows, selection_summary = self._select_proposals(**select_kwargs)
         for row in rerank_rows:
             row["source_raw_pred_index"] = int(pose_input_source_indices[int(row["pred_index"])])
         selection_results = self._mark_selected(filter_results, kept_indices)

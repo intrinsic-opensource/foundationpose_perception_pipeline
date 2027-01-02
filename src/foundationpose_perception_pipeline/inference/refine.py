@@ -21,13 +21,19 @@ from foundationpose_perception_pipeline.config import (
     REPLACE_MID_NMS06_REFINEMENT_POLICY,
 )
 from foundationpose_perception_pipeline.dataset import Target
-from foundationpose_perception_pipeline.geometry import binary_mask_iou
+from foundationpose_perception_pipeline.geometry import bbox_from_mask_or_none, binary_mask_iou
 from foundationpose_perception_pipeline.inference.config import RefinementConfig
 from foundationpose_perception_pipeline.inference.detect import (
     base_text_state_from_prompt_state,  # noqa: F401
 )
 from foundationpose_perception_pipeline.pose import PoseFilterResult, PoseRenderer
 from foundationpose_perception_pipeline.visualize import xyxy_to_norm_cxcywh
+
+
+def _boxes_overlap(box_a: np.ndarray | None, box_b: np.ndarray | None) -> bool:
+    if box_a is None or box_b is None:
+        return False
+    return bool(box_a[2] > box_b[0] and box_b[2] > box_a[0] and box_a[3] > box_b[1] and box_b[3] > box_a[1])
 
 
 def apply_mask_nms_with_indices(
@@ -37,13 +43,19 @@ def apply_mask_nms_with_indices(
     scores: np.ndarray,
     threshold: float,
 ) -> tuple[list[int], np.ndarray, np.ndarray, np.ndarray]:
-    """Apply score-ordered mask NMS and return kept indices with filtered arrays."""
+    """Apply score-ordered mask NMS (with tight-mask bbox pre-rejection) and return kept indices with filtered arrays."""
     if len(boxes) == 0:
         return [], boxes, masks, scores
+    tight_boxes = [bbox_from_mask_or_none(mask) for mask in masks]
+    use_bbox_prefilter = threshold >= 0.0
     order = np.argsort(-scores)
     keep: list[int] = []
     for index in order.tolist():
-        if any(binary_mask_iou(masks[index], masks[kept]) > threshold for kept in keep):
+        if any(
+            (not use_bbox_prefilter or _boxes_overlap(tight_boxes[index], tight_boxes[kept]))
+            and binary_mask_iou(masks[index], masks[kept]) > threshold
+            for kept in keep
+        ):
             continue
         keep.append(index)
     return keep, boxes[keep], masks[keep], scores[keep]
@@ -58,18 +70,14 @@ def _image_size(image: Image.Image | np.ndarray) -> tuple[int, int]:
 
 def best_refined_candidate(
     *,
-    processor: Any,  # Sam3Processor; untyped to keep sam3 out of this module's imports
+    processor: Any,
     image: Image.Image | np.ndarray,
     base_text_state: dict[str, Any],
     render_box_xyxy: list[float],
     rendered_mask: np.ndarray,
 ) -> dict[str, Any] | None:
-    """Run one box-prompted SAM3 refinement and keep the best candidate mask."""
-    state = {
-        "original_height": base_text_state["original_height"],
-        "original_width": base_text_state["original_width"],
-        "backbone_out": base_text_state["backbone_out"],
-    }
+    """Run one box-prompted refinement pass and keep the best candidate mask."""
+    state = dict(base_text_state)
     state = processor.add_geometric_prompt(
         box=xyxy_to_norm_cxcywh(render_box_xyxy, _image_size(image)),
         label=True,

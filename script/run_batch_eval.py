@@ -20,11 +20,10 @@ from pathlib import Path
 from typing import Any
 
 from foundationpose_perception_pipeline.config import (
+    CONFIG_ENV_VAR,
     DEFAULT_DATE,
-    DEFAULT_RERANK_CUTOFF,
-    DEFAULT_RERANK_FORMULA,
-    DEFAULT_SAM3_RESOLUTION,
     add_config_argument,
+    resolve_config_path,
     settings_from_argv,
 )
 from foundationpose_perception_pipeline.config import (
@@ -45,6 +44,13 @@ from foundationpose_perception_pipeline.inference.depth import (
     backend_forwarded_flags,
     depth_backend_choices,
 )
+from foundationpose_perception_pipeline.inference.detect import (
+    add_detection_arguments,
+    detection_forwarded_flags,
+    effective_preset_defaults,
+    explicit_args_from_namespace,
+    is_auto_detection,
+)
 from foundationpose_perception_pipeline.inference.source import (
     add_source_arguments,
     depth_source_choices,
@@ -64,7 +70,8 @@ def parse_args() -> argparse.Namespace:
     path and threshold defaults -- so `--help` shows the values a bare run would actually use.
     """
     settings = settings_from_argv()
-    parser = argparse.ArgumentParser(description=__doc__)
+    preset_name, preset_defaults = effective_preset_defaults(settings)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     add_config_argument(parser)
     parser.add_argument("--dataset-root", type=Path, default=settings.dataset.root)
     parser.add_argument(
@@ -77,16 +84,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--datasets", nargs="*", default=None)
     parser.add_argument("--max-datasets", type=int, default=None)
     parser.add_argument("--max-scenes", type=int, default=None)
-    parser.add_argument(
-        "--confidence-threshold", type=float, default=settings.detection.sam3_confidence_threshold
-    )
-    parser.add_argument(
-        "--resolution",
-        type=int,
-        choices=[DEFAULT_SAM3_RESOLUTION],
-        default=DEFAULT_SAM3_RESOLUTION,
-        help=f"Fixed SAM3 ONNX input size ({DEFAULT_SAM3_RESOLUTION}x{DEFAULT_SAM3_RESOLUTION}); retained for CLI compatibility.",
-    )
+    add_detection_arguments(parser, preset_name=preset_name, preset_defaults=preset_defaults)
     parser.add_argument(
         "--depth-source",
         choices=depth_source_choices(),
@@ -234,8 +232,6 @@ def run_dataset(args: argparse.Namespace, dataset: str, shared_engine_cache_dir:
         str(dataset_output_dir),
         "--depth-source",
         args.depth_source,
-        "--confidence-threshold",
-        str(args.confidence_threshold),
         "--resolution",
         str(args.resolution),
         "--sam3-refinement-policy",
@@ -252,6 +248,11 @@ def run_dataset(args: argparse.Namespace, dataset: str, shared_engine_cache_dir:
         str(args.fp_n_refine),
         "--overwrite-results",
     ]
+    if args.config is not None or os.environ.get(CONFIG_ENV_VAR):
+        cmd.extend(["--config", str(resolve_config_path(args.config))])
+    if not is_auto_detection(args) or "confidence_threshold" in explicit_args_from_namespace(args):
+        cmd.extend(["--confidence-threshold", str(args.confidence_threshold)])
+    cmd.extend(detection_forwarded_flags(args))
     if args.max_scenes is not None:
         cmd.extend(["--max-scenes", str(args.max_scenes)])
     # Forward the GT cache and the FoundationStereo settings. Without the cache every dataset
@@ -314,6 +315,36 @@ def run_dataset(args: argparse.Namespace, dataset: str, shared_engine_cache_dir:
     return row
 
 
+def _apply_resolved_batch_provenance(
+    aggregate: dict[str, Any], run_rows: list[dict[str, Any]], args: argparse.Namespace
+) -> None:
+    """Replace auto-mode placeholder pipeline values with resolved child ``inference_config.json`` values."""
+    if not is_auto_detection(args):
+        return
+    pipeline = aggregate.get("pipeline")
+    if not isinstance(pipeline, dict):
+        return
+    configs: list[dict[str, Any]] = []
+    for row in run_rows:
+        out_dir = row.get("output_dir")
+        if not out_dir:
+            continue
+        cfg_path = Path(str(out_dir)) / "inference_config.json"
+        try:
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(loaded, dict):
+            configs.append(loaded)
+    explicit = explicit_args_from_namespace(args)
+    for key in ("rerank_formula", "rerank_cutoff", "confidence_threshold"):
+        values = [cfg[key] for cfg in configs if cfg.get(key) is not None]
+        if values and all(v == values[0] for v in values):
+            pipeline[key] = values[0]
+        elif key != "confidence_threshold" or key not in explicit or values:
+            pipeline[key] = "auto (per-dataset)"
+
+
 def main() -> None:
     """Run per-dataset pipeline jobs and continuously refresh aggregate outputs."""
     args = parse_args()
@@ -352,6 +383,8 @@ def main() -> None:
 
     shared_engine_cache_dir = args.output_root / "shared_foundationpose_engine_cache"
     shared_engine_cache_dir.mkdir(parents=True, exist_ok=True)
+    batch_settings = settings_from_argv()
+    _, batch_preset_defaults = effective_preset_defaults(batch_settings)
     report_generator = MultiDatasetReportGenerator(
         MultiDatasetReportConfig(
             dataset_root=args.dataset_root,
@@ -366,13 +399,13 @@ def main() -> None:
             refinement_replace_miou_low=DEFAULT_REFINEMENT_LOW_MIOU,
             refinement_replace_miou_high=DEFAULT_REFINEMENT_HIGH_MIOU,
             refinement_nms_threshold=DEFAULT_REFINEMENT_NMS_THRESHOLD,
-            rerank_formula=DEFAULT_RERANK_FORMULA,
-            rerank_cutoff=DEFAULT_RERANK_CUTOFF,
+            rerank_formula=str(batch_preset_defaults["rerank_formula"]),
+            rerank_cutoff=float(batch_preset_defaults["rerank_cutoff"]),
             fp_prepare_batch=args.fp_prepare_batch,
             fp_n_hypotheses=args.fp_n_hypotheses,
             fp_n_refine=args.fp_n_refine,
-            pose_error_threshold_mm=settings_from_argv().pose.max_vertex_error_threshold_mm,
-            pose_error_required_rate=settings_from_argv().pose.max_vertex_error_required_rate,
+            pose_error_threshold_mm=batch_settings.pose.max_vertex_error_threshold_mm,
+            pose_error_required_rate=batch_settings.pose.max_vertex_error_required_rate,
             prompt_source=f"{args.config or 'config/<profile>.yaml'} prompts, with object-name fallback",
             pose_min_visible_fractions=tuple(args.pose_min_visible_fraction),
         )
@@ -384,6 +417,7 @@ def main() -> None:
             row = run_dataset(args, dataset, shared_engine_cache_dir)
             run_rows.append(row)
             aggregate = report_generator.aggregate_outputs(run_rows)
+            _apply_resolved_batch_provenance(aggregate, run_rows, args)
             report_generator.write_outputs(aggregate, run_rows)
             if row["status"] == "failed" and not args.continue_on_error:
                 raise SystemExit(f"Dataset {dataset} failed; see {row['stderr_path']}")
@@ -410,6 +444,7 @@ def main() -> None:
             )
 
     aggregate = report_generator.aggregate_outputs(run_rows)
+    _apply_resolved_batch_provenance(aggregate, run_rows, args)
     report_generator.write_outputs(aggregate, run_rows)
     print(f"wrote {args.output_root / 'summary.json'}")
     print(f"wrote {args.output_root / 'report.md'}")
