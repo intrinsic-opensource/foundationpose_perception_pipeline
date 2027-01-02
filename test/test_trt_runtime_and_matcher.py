@@ -238,7 +238,7 @@ class TrtEngineAndDeviceBufferTest(unittest.TestCase):
             plan.with_suffix(".plan.json").write_text(json.dumps({"model_sha256": "abc123"}), encoding="utf-8")
             with patch.object(mod, "build_cached_engine", return_value=plan):
                 eng_legacy = mod.TRTEngine(onnx, precision="fp32")
-            self.assertIsNone(eng_legacy.source_digest)
+            self.assertEqual(eng_legacy.source_digest, f"stat:{plan.name}:{st.st_size}:{st.st_mtime_ns}")
             eng_legacy.release()
 
             # Missing plan or deserialize failure calls release() and raises the right exception.
@@ -259,6 +259,83 @@ class TrtEngineAndDeviceBufferTest(unittest.TestCase):
             ):
                 mod.TRTEngine(plan)
             self.assertEqual(rel_spy.call_count, 1)
+
+    def test_source_digest_swap_during_deserialize_and_mismatch(self) -> None:
+        with _patched_trt_env() as (mod, fake_trt, state), tempfile.TemporaryDirectory() as td:
+            onnx = Path(td) / "m.onnx"
+            onnx.write_bytes(b"onnx-v1")
+            plan = Path(td) / "m.plan"
+            sidecar = plan.with_suffix(".plan.json")
+            plan.write_bytes(b"PLAN-V1")
+            st_v1 = plan.stat()
+            sidecar.write_text(
+                json.dumps(
+                    {
+                        "precision": "fp32",
+                        "model_sha256": "digest-v1",
+                        "plan_size": st_v1.st_size,
+                        "plan_mtime_ns": st_v1.st_mtime_ns,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            base_runtime = fake_trt.Runtime
+
+            def _swapping_runtime(logger: Any) -> Any:
+                rt = base_runtime(logger)
+                orig_deserialize = rt.deserialize_cuda_engine
+
+                def _deserialize(buf: bytes) -> Any:
+                    tmp_plan = Path(td) / "m.plan.tmp"
+                    tmp_plan.write_bytes(b"PLAN-V2-LONGER")
+                    tmp_plan.replace(plan)
+                    st_v2 = plan.stat()
+                    sidecar.write_text(
+                        json.dumps(
+                            {
+                                "precision": "fp32",
+                                "model_sha256": "digest-v2",
+                                "plan_size": st_v2.st_size,
+                                "plan_mtime_ns": st_v2.st_mtime_ns,
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    return orig_deserialize(buf)
+
+                return types.SimpleNamespace(deserialize_cuda_engine=_deserialize)
+
+            with (
+                patch.object(mod, "build_cached_engine", return_value=plan),
+                patch.object(mod.trt, "Runtime", _swapping_runtime),
+            ):
+                eng_swapped = mod.TRTEngine(onnx, precision="fp32")
+            self.assertEqual(state["deserialized"], [b"PLAN-V1"])
+            self.assertEqual(eng_swapped.source_digest, "digest-v1")
+            self.assertEqual(json.loads(sidecar.read_text(encoding="utf-8"))["model_sha256"], "digest-v2")
+            eng_swapped.release()
+
+            # Sidecar already mismatched before deserialization falls back to loaded plan stat.
+            st_cur = plan.stat()
+            sidecar.write_text(
+                json.dumps(
+                    {
+                        "precision": "fp32",
+                        "model_sha256": "digest-v3",
+                        "plan_size": st_cur.st_size + 1,
+                        "plan_mtime_ns": st_cur.st_mtime_ns,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with patch.object(mod, "build_cached_engine", return_value=plan):
+                eng_mismatch = mod.TRTEngine(onnx, precision="fp32")
+            self.assertEqual(
+                eng_mismatch.source_digest,
+                f"stat:{plan.name}:{st_cur.st_size}:{st_cur.st_mtime_ns}",
+            )
+            eng_mismatch.release()
 
     def test_device_buffer_lifecycle_and_sync_infer(self) -> None:
         with _patched_trt_env() as (mod, _, state):
