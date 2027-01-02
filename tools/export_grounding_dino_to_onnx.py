@@ -94,7 +94,9 @@ def export_grounding_dino_model(
         import transformers.models.grounding_dino.modeling_grounding_dino as mgd
         from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
     except ImportError as exc:
-        raise SystemExit("transformers is required for Grounding-DINO export.") from exc
+        raise SystemExit(
+            "transformers is required for Grounding-DINO export: `uv pip install transformers==5.25.0`."
+        ) from exc
 
     spec = GDINO_SPECS[variant]
     if model_path is not None:

@@ -288,44 +288,6 @@ directory:
 python tools/export_sam3_to_onnx.py --config <profile> --checkpoint /path/to/sam3.pt
 ```
 
-#### Optional: Grounding-DINO + SAM 2.1 + DINOv2 (`cad_prompted`, Apache-2.0)
-
-No gated checkpoint or Hugging Face login is required. Install the export-only upstream packages
-(preferably in a separate venv so `numpy`/`torch` pins stay intact, passing `"numpy>=1.26,<2"` to
-match `pyproject.toml`):
-
-```bash
-SAM2_BUILD_CUDA=0 uv pip install --no-build-isolation --no-deps \
-  "git+https://github.com/facebookresearch/sam2.git@2b90b9f5ceec907a1c18123530e92e794ad901a4"
-uv pip install hydra-core iopath transformers "numpy>=1.26,<2"
-```
-
-Export the `base` / `large` variants used by the `cad_prompted` preset into the configured
-`models_dir` (pass `--output-dir` to override, `--variant tiny` / `--variant small` for the lighter
-variants, or `--verify` to check numerical parity against PyTorch with `onnxruntime`):
-
-```bash
-python tools/export_grounding_dino_to_onnx.py --config <profile> --variant base
-python tools/export_sam2_to_onnx.py --config <profile> --variant large
-python tools/export_dinov2_to_onnx.py --config <profile> --variant large
-```
-
-This writes four ONNX files (all Apache-2.0, no gated checkpoints):
-
-- `grounding_dino_base.onnx` (static 800×1066 BERT-free Grounding-DINO Swin-B with a frozen `"objects."` prompt; ~508 MB)
-- `sam21_large_image_encoder.onnx` (static batch-one 1024×1024 encoder)
-- `sam21_large_mask_decoder.onnx` (dynamic-batch 4-channel mask decoder; Pass 1 batched box proposals use channel 0, and Pass 2 box refinement decodes and evaluates all four valid channels with channel 0 first)
-- `dinov2_vitl14.onnx` (dynamic-batch 224×224 descriptor emitting L2-normalized CLS and patch tokens)
-
-No separate compile step is required: TensorRT builds and caches FP16 plans under
-`<models_dir>/engine_cache/` on first use. For textured or vertex-colored CAD meshes, optionally
-install `trimesh` at runtime (`uv pip install --no-deps trimesh`, or
-`uv pip install trimesh "numpy>=1.26,<2"`). Note that the default CLI scripts only read
-`obj_<id:06d>.ply` (matching FoundationPose's BOP layout); rendering `.glb`, `.gltf`, or `.obj`
-meshes requires passing `mesh_path` directly to `CadPromptedDetector.set_cad_prompt` or subclassing
-`PoseRenderer` to override both `mesh_path` and `mesh`. Without `trimesh`, `cad_prompted` falls back
-to rendering untextured gray meshes from raw vertices and faces.
-
 `--output-dir /path/to/models` overrides the export destination. If using that flag, configure
 the runtime to use the same directory. Export requires a CUDA device — upstream SAM3 (`96914d2`)
 builds two of its caches with a hardcoded `device="cuda"`, so a CPU model fails during decoder
@@ -346,13 +308,6 @@ empty/non-empty geometric-prompt branches. Box prompts use normalized `cxcywh` a
 No separate compilation command is required. SAM3 builds or reuses vision, text and mask-decoder
 plans when the processor is created (FP32 with TF32 enabled by default, whereas upstream PyTorch
 SAM3 runs under BF16 autocast). The box decoder builds/loads lazily on first refinement.
-
-A compiled plan is **not portable** — it is specific to the GPU architecture, the TensorRT
-version, the precision and the input shape. `engine_cache/` keys on exactly those, and the JSON
-sidecar records the source model's hash, which is checked on reuse, so a stale plan is never
-silently reused. Do not commit plans; rebuild after any
-TensorRT change, including one driven by the FoundationPose Inference Library, which pins the same
-`tensorrt-cu13` version.
 
 For precompiled deployment, use the exact conventional names below with your deployment
 TensorRT installation's `trtexec`:
@@ -378,6 +333,53 @@ built without it, the box-decoder build fails with
 `(parseFromFile): INTERNAL_ERROR: Unable to open library: libnvinfer_vc_plugin.so.10`; re-run
 `uv sync --inexact`. (NGC TensorRT containers and systems with `libnvinfer-vc-plugin10` from the
 NVIDIA apt repo already have it on the system library path.)
+
+#### Optional: Grounding-DINO + SAM 2.1 + DINOv2 (`cad_prompted`, Apache-2.0)
+
+No gated checkpoint or Hugging Face login is required. Install the export-only upstream packages
+(preferably in a separate venv so `numpy`/`torch` pins stay intact, passing `numpy==1.26.4` to
+match `uv.lock`):
+
+```bash
+SAM2_BUILD_CUDA=0 uv pip install --no-build-isolation --no-deps \
+  "git+https://github.com/facebookresearch/sam2.git@2b90b9f5ceec907a1c18123530e92e794ad901a4"
+uv pip install hydra-core==1.3.8 iopath==0.1.10 transformers==5.25.0 numpy==1.26.4
+```
+
+Export the `base` / `large` variants used by the `cad_prompted` preset into the configured
+`models_dir` (pass `--output-dir` to override, `--variant tiny` / `--variant small` for the lighter
+variants, or `--verify` to check numerical parity against PyTorch with `onnxruntime`):
+
+```bash
+python tools/export_grounding_dino_to_onnx.py --config <profile> --variant base
+python tools/export_sam2_to_onnx.py --config <profile> --variant large
+python tools/export_dinov2_to_onnx.py --config <profile> --variant large
+```
+
+This writes four ONNX files (all Apache-2.0, no gated checkpoints):
+
+- `grounding_dino_base.onnx` (static 800×1066 BERT-free Grounding-DINO Swin-B with a frozen `"objects."` prompt; ~508 MB)
+- `sam21_large_image_encoder.onnx` (static batch-one 1024×1024 encoder)
+- `sam21_large_mask_decoder.onnx` (dynamic-batch 4-channel mask decoder; Pass 1 batched box proposals use channel 0, and Pass 2 box refinement decodes and evaluates all four valid channels with channel 0 first)
+- `dinov2_vitl14.onnx` (dynamic-batch 224×224 descriptor emitting L2-normalized CLS and patch tokens)
+
+No separate compile step is required: TensorRT builds and caches FP16 plans under
+`<models_dir>/engine_cache/` on first use. For textured or vertex-colored CAD meshes, optionally
+install `trimesh` at runtime (`uv pip install --no-deps trimesh==5.2.6`, or
+`uv pip install trimesh==5.2.6 numpy==1.26.4`). Note that the default CLI scripts only read
+`obj_<id:06d>.ply` (matching FoundationPose's BOP layout); rendering `.glb`, `.gltf`, or `.obj`
+meshes requires passing `mesh_path` directly to `CadPromptedDetector.set_cad_prompt` or subclassing
+`PoseRenderer` to override both `mesh_path` and `mesh`. Without `trimesh`, `cad_prompted` falls back
+to rendering untextured gray meshes from raw vertices and faces.
+
+#### Shared plan portability and device flags
+
+A compiled plan is **not portable** — it is specific to the GPU architecture, the TensorRT
+version, the precision and the input shape. `engine_cache/` keys on exactly those, and the JSON
+sidecar records the source model's hash, which is checked on reuse, so a stale plan is never
+silently reused. Do not commit plans; rebuild after any
+TensorRT change, including one driven by the FoundationPose Inference Library, which pins the same
+`tensorrt-cu13` version.
 
 Both SAM3 and FoundationStereo follow `--device` (`cuda` or `cuda:N`); FoundationPose follows
 `--fp-device-id`. Use `--device cuda:0 --fp-device-id 0` for the single-GPU pipeline.

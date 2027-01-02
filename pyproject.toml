@@ -67,7 +67,7 @@ dependencies = [
 #                   .glb/.gltf/.obj when passing mesh_path directly or overriding both
 #                   PoseRenderer.mesh_path and PoseRenderer.mesh; default CLI scripts read only
 #                   obj_<id>.ply) CAD meshes in `cad_prompted` (install via
-#                   `uv pip install --no-deps trimesh`, or `uv pip install trimesh "numpy>=1.26,<2"`).
+#                   `uv pip install --no-deps trimesh==5.2.6`, or `uv pip install trimesh==5.2.6 numpy==1.26.4`).
 #                   When absent, `cad_prompted` renders untextured gray meshes from raw vertices/faces.
 #
 # CUDA-suffixed torch wheels are not on PyPI. The [tool.uv.index] block below points uv at the

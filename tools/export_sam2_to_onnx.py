@@ -10,7 +10,7 @@ box refinement share one decoder graph at zero extra compute.
 Install upstream ``sam2`` without triggering build-isolation torch/CUDA extension builds:
     SAM2_BUILD_CUDA=0 uv pip install --no-build-isolation --no-deps \\
         "git+https://github.com/facebookresearch/sam2.git@2b90b9f5ceec907a1c18123530e92e794ad901a4"
-    uv pip install hydra-core iopath
+    uv pip install hydra-core==1.3.8 iopath==0.1.10
 """
 
 from __future__ import annotations
@@ -193,7 +193,7 @@ def export_sam2_models(
             "sam2 is required for export. Install with:\n"
             "  SAM2_BUILD_CUDA=0 uv pip install --no-build-isolation --no-deps "
             '"git+https://github.com/facebookresearch/sam2.git@2b90b9f5ceec907a1c18123530e92e794ad901a4"\n'
-            "  uv pip install hydra-core iopath"
+            "  uv pip install hydra-core==1.3.8 iopath==0.1.10"
         ) from exc
 
     spec = SAM2_SPECS[variant]

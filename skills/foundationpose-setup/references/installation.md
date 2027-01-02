@@ -126,12 +126,12 @@ static batch-one ONNX graphs and copy `bpe_simple_vocab_16e6.txt.gz` into your m
 
 For the optional `cad_prompted` preset (Apache-2.0, no gated checkpoint), install the export-only
 upstream packages (preferably in a separate venv so `numpy`/`torch` pins stay intact, passing
-`"numpy>=1.26,<2"` to match `pyproject.toml`):
+`numpy==1.26.4` to match `uv.lock`):
 
 ```bash
 SAM2_BUILD_CUDA=0 uv pip install --no-build-isolation --no-deps \
   "git+https://github.com/facebookresearch/sam2.git@2b90b9f5ceec907a1c18123530e92e794ad901a4"
-uv pip install hydra-core iopath transformers "numpy>=1.26,<2"
+uv pip install hydra-core==1.3.8 iopath==0.1.10 transformers==5.25.0 numpy==1.26.4
 ```
 
 Then export into your model directory:
